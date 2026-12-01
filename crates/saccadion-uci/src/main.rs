@@ -57,7 +57,7 @@ fn print_bio_eval(engine: &mut SearchEngine, pos: &mut Position) {
         true,
     );
     let (sp, dp) = engine.weights.param_counts();
-    println!("=== SACCADION-4 BIOLOGICAL CIRCUIT TELEMETRY ===");
+    println!("=== SACCADION-10 BIOLOGICAL CIRCUIT TELEMETRY ===");
     println!("FEN                : {}", pos.to_fen());
     println!("Params (Sparse/Dns): {} / {}", sp, dp);
     println!(

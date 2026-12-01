@@ -87,6 +87,25 @@ fn matvec_opt(
     }
 }
 
+/// Reusable scratch buffers for Forward & Retrograde 6-Channel GNN hops (zero per-hop heap churn).
+struct GnnScratch {
+    x_buf: Vec<f32>,
+    agg: Vec<f32>,
+    proj: Vec<f32>,
+    signed_sum: Vec<f32>,
+}
+
+impl GnnScratch {
+    fn new(d: usize) -> Self {
+        Self {
+            x_buf: vec![0.0f32; 64 * d],
+            agg: vec![0.0f32; 64 * d],
+            proj: vec![0.0f32; d],
+            signed_sum: vec![0.0f32; 64 * d],
+        }
+    }
+}
+
 /// FlyWire Dale's-Law 6-Channel Forward Chess-Graph GNN (A: u -> v):
 /// Propagates signed synaptic messages along STM Atk/Def (+E), Opp Atk/Def (-I),
 /// and STM/Opp X-Ray Through-Blocker (+/-0.7) edges across all 64 squares!
@@ -96,34 +115,32 @@ fn apply_flywire_gnn_hop(
     w: &SaccadionWeights,
     d: usize,
     use_i8: bool,
+    sc: &mut GnnScratch,
 ) {
-    let mut x_g = vec![0.0f32; 64 * d];
     for sq in 0..64 {
         layer_norm(
             &sq_state[sq * d..(sq + 1) * d],
             &w.b_gnn_ln_g,
             &w.b_gnn_ln_b,
-            &mut x_g[sq * d..(sq + 1) * d],
+            &mut sc.x_buf[sq * d..(sq + 1) * d],
         );
     }
-    let mut agg = vec![0.0f32; 64 * d];
     let mut in_deg = [0.0f32; 64];
-    let mut proj = vec![0.0f32; d];
-    let mut signed_sum = vec![0.0f32; 64 * d];
+    sc.signed_sum.fill(0.0);
 
     for k in 0..GRAPH_EDGE_TYPES {
-        agg.fill(0.0);
+        sc.agg.fill(0.0);
         in_deg.fill(0.0);
         for u in 0..64 {
             let mask = graph_adj[k][u];
             if mask == 0 {
                 continue;
             }
-            let xu = &x_g[u * d..(u + 1) * d];
+            let xu = &sc.x_buf[u * d..(u + 1) * d];
             for v_sq in Bitboard(mask) {
                 let v = v_sq.index();
                 in_deg[v] += 1.0;
-                let dst = &mut agg[v * d..(v + 1) * d];
+                let dst = &mut sc.agg[v * d..(v + 1) * d];
                 add_inplace_f32(dst, xu);
             }
         }
@@ -135,18 +152,18 @@ fn apply_flywire_gnn_hop(
                 continue;
             }
             let inv = 1.0 / (in_deg[v] + 1.0);
-            let av = &mut agg[v * d..(v + 1) * d];
+            let av = &mut sc.agg[v * d..(v + 1) * d];
             for j in 0..d {
                 av[j] *= inv;
             }
-            matvec_opt(wk, wq, av, d, d, &mut proj, use_i8);
-            let dst = &mut signed_sum[v * d..(v + 1) * d];
-            axpy_f32(dst, &proj, sign);
+            matvec_opt(wk, wq, av, d, d, &mut sc.proj, use_i8);
+            let dst = &mut sc.signed_sum[v * d..(v + 1) * d];
+            axpy_f32(dst, &sc.proj, sign);
         }
     }
 
     for i in 0..64 * d {
-        sq_state[i] += silu(signed_sum[i]);
+        sq_state[i] += silu(sc.signed_sum[i]);
     }
 }
 
@@ -161,10 +178,10 @@ fn apply_retrograde_gnn_hop(
     w: &SaccadionWeights,
     d: usize,
     use_i8: bool,
+    sc: &mut GnnScratch,
 ) {
-    let mut x_r = vec![0.0f32; 64 * d];
     for sq in 0..64 {
-        let dst = &mut x_r[sq * d..(sq + 1) * d];
+        let dst = &mut sc.x_buf[sq * d..(sq + 1) * d];
         layer_norm(
             &sq_state[sq * d..(sq + 1) * d],
             &w.b_retro_ln_g,
@@ -176,9 +193,7 @@ fn apply_retrograde_gnn_hop(
             dst[j] *= gw;
         }
     }
-    let mut agg_u = vec![0.0f32; d];
-    let mut proj = vec![0.0f32; d];
-    let mut signed_sum = vec![0.0f32; 64 * d];
+    sc.signed_sum.fill(0.0);
 
     for k in 0..GRAPH_EDGE_TYPES {
         let wk = &w.b_retro_w[k * d * d..(k + 1) * d * d];
@@ -190,21 +205,22 @@ fn apply_retrograde_gnn_hop(
                 continue;
             }
             let inv = 1.0 / (mask.count_ones() as f32 + 1.0);
+            let agg_u = &mut sc.agg[..d];
             agg_u.fill(0.0);
             for v_sq in Bitboard(mask) {
                 let v = v_sq.index();
-                add_inplace_f32(&mut agg_u, &x_r[v * d..(v + 1) * d]);
+                add_inplace_f32(agg_u, &sc.x_buf[v * d..(v + 1) * d]);
             }
             for j in 0..d {
                 agg_u[j] *= inv;
             }
-            matvec_opt(wk, wq, &agg_u, d, d, &mut proj, use_i8);
-            axpy_f32(&mut signed_sum[u * d..(u + 1) * d], &proj, sign);
+            matvec_opt(wk, wq, agg_u, d, d, &mut sc.proj, use_i8);
+            axpy_f32(&mut sc.signed_sum[u * d..(u + 1) * d], &sc.proj, sign);
         }
     }
 
     for i in 0..64 * d {
-        sq_state[i] += silu(signed_sum[i]);
+        sq_state[i] += silu(sc.signed_sum[i]);
     }
 }
 
@@ -373,7 +389,8 @@ fn evaluate_stream_b_inner(
 
     // B1a. FlyWire 6-Channel X-Ray Forward Chess-Graph GNN (Hop 1: immediate 1-hop live graph!)
     let graph_adj = extract_chess_graph_adj(pos);
-    apply_flywire_gnn_hop(&mut sq_state, &graph_adj, w, d, use_i8);
+    let mut gnn_sc = GnnScratch::new(d);
+    apply_flywire_gnn_hop(&mut sq_state, &graph_adj, w, d, use_i8, &mut gnn_sc);
     let mut retro_goal_saliency = [0.5f32; 64];
 
     // -------------------------------------------------------------------------
@@ -503,15 +520,15 @@ fn evaluate_stream_b_inner(
         // - After Layer 1: Predict FC2 Target-Square Goal Saliency + Backward Retrograde Hop 1 (A^T)
         // - After Layer 2: Backward Retrograde Hop 2 (A^T) -> deep 2-to-4-hop causal credit assignment!
         if l == 0 {
-            apply_flywire_gnn_hop(&mut sq_state, &graph_adj, w, d, use_i8);
+            apply_flywire_gnn_hop(&mut sq_state, &graph_adj, w, d, use_i8, &mut gnn_sc);
         } else if l == 1 {
             for sq in 0..64 {
                 let s = &sq_state[sq * d..(sq + 1) * d];
                 retro_goal_saliency[sq] = sigmoid(dot_f32(&w.b_retro_goal_w, s) + w.b_retro_goal_b);
             }
-            apply_retrograde_gnn_hop(&mut sq_state, &graph_adj, &retro_goal_saliency, w, d, use_i8);
+            apply_retrograde_gnn_hop(&mut sq_state, &graph_adj, &retro_goal_saliency, w, d, use_i8, &mut gnn_sc);
         } else if l == 2 {
-            apply_retrograde_gnn_hop(&mut sq_state, &graph_adj, &retro_goal_saliency, w, d, use_i8);
+            apply_retrograde_gnn_hop(&mut sq_state, &graph_adj, &retro_goal_saliency, w, d, use_i8, &mut gnn_sc);
         }
     }
 
@@ -539,14 +556,19 @@ fn evaluate_stream_b_inner(
     let mut cent_board_mask = [0.5f32; 64];
     let mut broad_proj = vec![0.0f32; d];
     let mut sq_tmp = vec![0.0f32; d];
+    let mut v_tmp = vec![0.0f32; cx_d];
+    let mut h_tmp = vec![0.0f32; cx_d];
+    let mut cx_ln_tmp = vec![0.0f32; cx_d];
 
     let inv_sqrt_d = 1.0 / (d as f32).sqrt();
     let mut ticks_used = 0usize;
+    // Align live adaptive inference with trained CX tick budget (T <= 4) to prevent 6-tick OOD drift!
+    let max_ticks = if adaptive_halt { cfg.cx_max_ticks.min(4) } else { cfg.cx_max_ticks };
 
     // -------------------------------------------------------------------------
     // B2-B4. Weight-Tied Central Complex + Rich-Club Recurrent Deliberation Loop
     // -------------------------------------------------------------------------
-    for tick in 0..cfg.cx_max_ticks {
+    for tick in 0..max_ticks {
         if is_aborted() {
             return None;
         }
@@ -635,8 +657,6 @@ fn evaluate_stream_b_inner(
 
         //   2) vDelta multi-step plan composition + hDelta 180-deg phase shift (roll by 8 sectors!)
         //      modulated by Serotonin (Prophylaxis = subtract opponent counter-plan vector)
-        let mut v_tmp = vec![0.0f32; cx_d];
-        let mut h_tmp = vec![0.0f32; cx_d];
         for sec in 0..sectors {
             let prev_s = &cx_phasor[sec * cx_d..(sec + 1) * cx_d];
             matvec(&w.b_vdelta, prev_s, cx_d, cx_d, &mut v_tmp);
@@ -682,7 +702,6 @@ fn evaluate_stream_b_inner(
                 cx_phasor[sec * cx_d + j] = (u_val - d7_inh - ctx_inh).max(0.0);
             }
         }
-        let mut cx_ln_tmp = vec![0.0f32; cx_d];
         for sec in 0..sectors {
             let sl = &cx_phasor[sec * cx_d..(sec + 1) * cx_d];
             layer_norm(sl, &w.b_cx_ln_g, &w.b_cx_ln_b, &mut cx_ln_tmp);

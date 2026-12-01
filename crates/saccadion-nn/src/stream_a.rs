@@ -538,7 +538,7 @@ impl GiantFiberStack {
         let stm_i = pos.side_to_move.index();
         let opp_i = stm_i ^ 1;
 
-        let mut pair = [0.0f32; 512];
+        let mut pair = [0.0f32; 1024];
         let pair_sl = &mut pair[..ab];
         giant_fiber_pairwise_fill_i16(&entry.acc[stm_i], &mut pair_sl[..half_ab], FT_I16_INV_SCALE);
         giant_fiber_pairwise_fill_i16(&entry.acc[opp_i], &mut pair_sl[half_ab..ab], FT_I16_INV_SCALE);
@@ -695,7 +695,7 @@ pub fn evaluate_giant_fiber_cp(
 
     let stm = pos.side_to_move;
     let opp = stm.flip();
-    let mut pair = [0.0f32; 512];
+    let mut pair = [0.0f32; 1024];
     let pair_sl = &mut pair[..ab_dim];
 
     let sez_stm = {
@@ -733,7 +733,7 @@ pub fn evaluate_giant_fiber_fp32(
     let stack = pos.phase_bucket().min(cfg.num_phase_stacks - 1);
     let stm = pos.side_to_move;
     let opp = stm.flip();
-    let mut pair = [0.0f32; 512];
+    let mut pair = [0.0f32; 1024];
     let pair_sl = &mut pair[..ab_dim];
 
     let sez_stm = {

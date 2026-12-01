@@ -290,22 +290,22 @@ def build_freeze_thaw_schedule(
     qat_active = epoch >= max(2, total_epochs - 1) and total_epochs >= 4
 
     if epoch <= p1_end:
-        stage, name, ticks, apl_t, qat = 1, "P1:Foundation-Thaw", 3, 0.14, False
-        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 1.0, 1.0, 1.0, 1.0, 0.60, 0.35, 0.0
-        fmap = {"GF+HalfKA": "THAWED 1.0x", "Optic+GNN": "THAWED 1.0x", "CX+World": "WARM 0.6x", "Meta-DA": "FROZEN 0.0x"}
+        stage, name, ticks, apl_t, qat = 1, "P1:Foundation-Thaw", 3, 0.12, False
+        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 1.0, 1.0, 1.0, 1.0, 0.75, 0.50, 0.0
+        fmap = {"GF+HalfKA": "THAWED 1.0x", "Optic+GNN": "THAWED 1.0x", "CX+World": "WARM 0.75x", "Meta-DA": "FROZEN 0.0x"}
     elif epoch <= p2_end:
-        stage, name, ticks, apl_t, qat = 2, "P2:Causal-Blunder-Thaw", 4, 0.10, False
-        # Keep Giant Fiber & HalfKA actively learning and distilling from Stream B in P2!
-        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 0.75, 0.35, 0.12, 1.0, 1.0, 1.0, 0.0
-        fmap = {"GF+HalfKA": "DISTILL 0.75x", "Optic+GNN": "THAWED 1.0x", "CX+World": "THAWED 1.0x", "Meta-DA": "FROZEN 0.0x"}
+        stage, name, ticks, apl_t, qat = 2, "P2:Causal-Blunder-Thaw", 4, 0.09, False
+        # Smooth co-training without abrupt gradient shock on HalfKA/GF!
+        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 0.85, 0.60, 0.25, 1.0, 1.0, 1.0, 0.0
+        fmap = {"GF+HalfKA": "DISTILL 0.85x", "Optic+GNN": "THAWED 1.0x", "CX+World": "THAWED 1.0x", "Meta-DA": "FROZEN 0.0x"}
     elif epoch <= p3_end:
         stage, name, ticks, apl_t, qat = 3, "P3:Distill-Dopamine-Thaw", 4, 0.08, False
-        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 1.0, 0.45, 0.18, 0.20, 0.45, 0.55, 1.0
-        fmap = {"GF+HalfKA": "THAWED 1.0x", "Optic+GNN": "WARM 0.2x", "CX+World": "WARM 0.45x", "Meta-DA": "THAWED 1.0x"}
+        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 1.0, 0.55, 0.20, 0.45, 0.65, 0.70, 1.0
+        fmap = {"GF+HalfKA": "THAWED 1.0x", "Optic+GNN": "WARM 0.45x", "CX+World": "WARM 0.65x", "Meta-DA": "THAWED 1.0x"}
     else:
         stage, name, ticks, apl_t, qat = 4, "P4:Apex-Polish+QAT" if qat_active else "P4:Apex-Polish", 4, 0.08, qat_active
-        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 0.35, 0.20, 0.10, 0.25, 0.35, 0.35, 0.40
-        fmap = {"GF+HalfKA": "POLISH 0.3x", "Optic+GNN": "POLISH 0.25x", "CX+World": "POLISH 0.35x", "Meta-DA": "POLISH 0.4x"}
+        m_gf, m_ft, m_sez, m_optic, m_cx, m_wm, m_da = 0.45, 0.30, 0.15, 0.35, 0.45, 0.45, 0.50
+        fmap = {"GF+HalfKA": "POLISH 0.45x", "Optic+GNN": "POLISH 0.35x", "CX+World": "POLISH 0.45x", "Meta-DA": "POLISH 0.50x"}
 
     scales: Dict[str, jnp.ndarray] = {}
     for k in params:
@@ -626,7 +626,7 @@ def train_saccadion_smart(
     total_steps = steps_per_epoch * epochs
     dev_label = f"{n_dev}x {jax.devices()[0].platform.upper()}"
 
-    print(f"=== SACCADION-8 RETROGRADE FISCHER-GRAPH (6CH-XRAY+A^T+2PLY-WM+INT8) SMART TPU TRAINER ===")
+    print(f"=== SACCADION-10 LEAN-APEX (PCGrad + Persistent dFB + 2L-NNUE-GF + RetroGraph) TPU TRAINER ===")
     print(f"Devices      : {dev_label} (pmap={use_pmap})")
     print(f"Model Tier   : tier_id={cfg.tier_id} (acc_dim={cfg.acc_dim}, D={cfg.stream_b_dim}, CX={cfg.cx_dim}, T_max={cfg.cx_max_ticks})")
     print(f"Dataset      : train={len(train_ds):,} pos | val={len(val_ds):,} pos | traj={len(traj_ds)//12:,} windows")
@@ -714,7 +714,7 @@ def train_saccadion_smart(
         if key in compiled_train:
             return compiled_train[key]
 
-        def loss_single(cur_p, batch, apl_target, apl_w, rng_key):
+        def loss_split(cur_p, batch, apl_target, apl_w, rng_key):
             k_aug, k1, k3 = jax.random.split(rng_key, 3)
             batch_f = _augment_batch_file_mirror_jax(_unpack_batch_on_tpu(batch), k_aug, prob=0.5)
             out_a = forward_stream_a(
@@ -729,13 +729,35 @@ def train_saccadion_smart(
                 graph_adj_u32=batch_f.get("graph_adj"),
                 qat=qat, causal_drop_key=k3, drop_rate=0.12,
             )
-            return compute_multitask_loss(
+            _, metrics = compute_multitask_loss(
                 out_a, out_b, batch_f, apl_target_active=apl_target, apl_weight=apl_w, params=cur_p, out_a_unmasked=None
             )
+            return (metrics["primary_loss"], metrics["aux_loss"]), metrics
+
+        def _pcgrad_grads(cur_p, batch, apl_target, apl_w, rng_key):
+            """Conflict-Free Gradient Surgery (PCGrad) in a single forward pass via jax.vjp:
+            Projects out any auxiliary gradient component that conflicts (<g_aux, g_prim> < 0)
+            with primary Value+Policy chess strength!"""
+            (_, _), vjp_fn, metrics = jax.vjp(
+                lambda pp: loss_split(pp, batch, apl_target, apl_w, rng_key),
+                cur_p,
+                has_aux=True,
+            )
+            (g_prim,) = vjp_fn((jnp.array(1.0, dtype=jnp.float32), jnp.array(0.0, dtype=jnp.float32)))
+            (g_aux,) = vjp_fn((jnp.array(0.0, dtype=jnp.float32), jnp.array(1.0, dtype=jnp.float32)))
+
+            def _proj(gp, ga):
+                dot = jnp.sum(gp * ga)
+                norm_sq = jnp.sum(gp * gp) + jnp.float32(1e-8)
+                ga_safe = jnp.where(dot < 0.0, ga - (dot / norm_sq) * gp, ga)
+                return gp + ga_safe
+
+            grads = jax.tree_util.tree_map(_proj, g_prim, g_aux)
+            return grads, metrics
 
         if use_pmap:
             def pstep(p, ema_p, ost, batch, apl_target, apl_w, rng_key, gscales):
-                (_, metrics), grads = jax.value_and_grad(loss_single, has_aux=True)(p, batch, apl_target, apl_w, rng_key)
+                grads, metrics = _pcgrad_grads(p, batch, apl_target, apl_w, rng_key)
                 grads = jax.lax.pmean(grads, axis_name="dev")
                 grads = jax.tree_util.tree_map(lambda g, s: g * s, grads, gscales)
                 metrics = jax.lax.pmean(metrics, axis_name="dev")
@@ -748,7 +770,7 @@ def train_saccadion_smart(
         else:
             @jax.jit
             def jstep(p, ema_p, ost, batch, apl_target, apl_w, rng_key, gscales):
-                (_, metrics), grads = jax.value_and_grad(loss_single, has_aux=True)(p, batch, apl_target, apl_w, rng_key)
+                grads, metrics = _pcgrad_grads(p, batch, apl_target, apl_w, rng_key)
                 grads = jax.tree_util.tree_map(lambda g, s: g * s, grads, gscales)
                 updates, new_ost = tx.update(grads, ost, p)
                 new_p = optax.apply_updates(p, updates)
@@ -1040,31 +1062,50 @@ def train_saccadion_smart(
 
             # Unwrap single-host copy for clean held-out Validation (BOTH Live & Polyak EMA!)
             replay_batches_run = 0
-            # Live Zero-Teacher dFB Self-Discovery Burst: ONLY activates once 2-Layer Giant Fiber
-            # reaches <65 cp Quiet MAE so low-depth self-play NEVER dilutes 2,700+ Elo weights!
+            # Persistent Zero-Teacher dFB Self-Discovery Replay Pool (Fischer/Carlsen Active Learning):
+            # Accumulates deeper (depth-7) search-to-intuition self-play positions across epochs
+            # instead of discarding them, capped at ~200k freshest positions (~25 MB on disk).
             best_saccnet_path = export_dir / "saccadion_best.saccnet"
             rust_uci_bin = arena._find_rust_uci() if arena is not None else None
             last_gf_mae = history[-1].get("val_gf_quiet_mae", 999.0) if history else 999.0
+            dfb_pool_path = checkpoint_dir / "dfb_replay_pool.sacc"
             if (
-                epoch >= 6
-                and (epoch % 2 == 0)
-                and last_gf_mae < 65.0
+                epoch >= 3
+                and last_gf_mae < 95.0
                 and best_saccnet_path.exists()
                 and rust_uci_bin is not None
             ):
                 sp_out = fast_cache_dir / f"dfb_selfplay_ep{epoch}.sacc"
                 try:
+                    sp_depth = "7" if last_gf_mae < 60.0 else "6"
                     sp_res = subprocess.run(
-                        [str(rust_uci_bin), "selfplay", str(best_saccnet_path), str(sp_out), "48", "5"],
+                        [str(rust_uci_bin), "selfplay", str(best_saccnet_path), str(sp_out), "64", sp_depth],
                         capture_output=True,
                         text=True,
-                        timeout=75,
+                        timeout=120,
                         check=False,
                     )
-                    if sp_res.returncode == 0 and sp_out.exists() and sp_out.stat().st_size > 16 + 128 * eff_bsz:
-                        sp_ds = SaccShardDataset([sp_out], cache_dir=None, split_name=f"sp_ep{epoch}")
+                    if sp_res.returncode == 0 and sp_out.exists() and sp_out.stat().st_size > 16 + 128:
+                        # Append freshly discovered positions into the persistent rolling dFB pool
+                        new_raw = sp_out.read_bytes()
+                        if len(new_raw) > 16:
+                            header, body = new_raw[:16], new_raw[16:]
+                            if dfb_pool_path.exists() and dfb_pool_path.stat().st_size > 16:
+                                old_body = dfb_pool_path.read_bytes()[16:]
+                                combined = old_body + body
+                            else:
+                                combined = body
+                            max_bytes = 200_000 * 128
+                            if len(combined) > max_bytes:
+                                combined = combined[-max_bytes:]
+                            n_recs = len(combined) // 128
+                            import struct as _st
+                            new_hdr = header[:8] + _st.pack("<II", n_recs, 0)
+                            dfb_pool_path.write_bytes(new_hdr + combined[: n_recs * 128])
+                    if dfb_pool_path.exists() and dfb_pool_path.stat().st_size > 16 + 128 * eff_bsz:
+                        sp_ds = SaccShardDataset([dfb_pool_path], cache_dir=None, split_name=f"dfb_pool_ep{epoch}")
                         if len(sp_ds) >= eff_bsz:
-                            sp_scales = jax.tree_util.tree_map(lambda s: s * jnp.float32(0.35), grad_scales)
+                            sp_scales = jax.tree_util.tree_map(lambda s: s * jnp.float32(0.65), grad_scales)
                             for sp_b in sp_ds.iter_batches(eff_bsz, seed=epoch * 313, mirror_prob=0.5):
                                 if train_ds._cached and getattr(train_ds, "_bd_is_i8", False):
                                     sp_b["board_feats"] = np.clip(
@@ -1082,9 +1123,13 @@ def train_saccadion_smart(
                                         params_dev, ema_dev, opt_dev, b_sp, apl_target, apl_weight, sp_key, sp_scales
                                     )
                                 replay_batches_run += 1
-                                if replay_batches_run >= 12:
+                                if replay_batches_run >= 48:
                                     break
-                            print(f"  [dFB Self-Discovery] Trained {replay_batches_run} zero-teacher batches from {len(sp_ds):,} fresh Saccadion positions!", flush=True)
+                            print(
+                                f"  [dFB Persistent Replay] Trained {replay_batches_run} active batches "
+                                f"from {len(sp_ds):,} cumulative self-discovered positions (depth={sp_depth})!",
+                                flush=True,
+                            )
                 except Exception:
                     pass
                 finally:
@@ -1144,9 +1189,9 @@ def train_saccadion_smart(
 
             ep_sec = max(1e-3, time.time() - (t_loop_start or t_ep0))
 
-            # Adaptive APL Sparsity Controller (keeps Active KCs tightly pinned near 8.0% FlyWire target)
+            # Adaptive APL Sparsity Controller (steers Active KCs cleanly down to 8.0% FlyWire target)
             if v_mean["active_kc_ratio"] > apl_target + 0.015:
-                apl_weight = min(1.50, apl_weight * 1.35)
+                apl_weight = min(4.00, apl_weight * 1.50)
             elif v_mean["active_kc_ratio"] < apl_target * 0.70:
                 apl_weight = max(0.01, apl_weight * 0.85)
 
@@ -1292,8 +1337,8 @@ def train_saccadion_smart(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Saccadion-1 Smart Epoch-by-Epoch Colab TPU Trainer")
-    parser.add_argument("--tier", choices=["tiny", "nano", "pro"], default="nano")
+    parser = argparse.ArgumentParser(description="Saccadion-10 Lean-Apex Smart Colab TPU Trainer")
+    parser.add_argument("--tier", choices=["tiny", "nano", "pro", "apex30m"], default="apex30m")
     parser.add_argument("--shard-dir", default="data/shards")
     parser.add_argument("--ckpt-dir", default="checkpoints")
     parser.add_argument("--export-dir", default="exports")
@@ -1303,7 +1348,12 @@ if __name__ == "__main__":
     parser.add_argument("--lr-adamw", type=float, default=1.5e-3)
     args = parser.parse_args()
 
-    cfg = {"tiny": SaccadionConfig.tiny, "nano": SaccadionConfig.nano, "pro": SaccadionConfig.pro}[args.tier]()
+    cfg = {
+        "tiny": SaccadionConfig.tiny,
+        "nano": SaccadionConfig.nano,
+        "pro": SaccadionConfig.pro,
+        "apex30m": SaccadionConfig.apex30m,
+    }[args.tier]()
     train_saccadion_smart(
         cfg=cfg,
         shard_dir=Path(args.shard_dir),

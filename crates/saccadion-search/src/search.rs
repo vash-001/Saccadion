@@ -581,16 +581,17 @@ impl DnpWorker {
         }
 
         // 5. Selective INT8 Stream B Deep Strategic Brain:
-        //    In blitz (<= 500 ms), run Stream B ONLY at root so 90% of the clock powers deep PVS!
-        //    In rapid/classical/fixed-depth (> 500 ms or untimed), deliberate on deep PV crossroads.
+        //    In blitz (<= 500 ms), run Stream B ONLY at root (async) so 95%+ of the clock powers deep PVS!
+        //    In rapid/classical/fixed-depth (> 500 ms or untimed), deliberate strictly on deep PV crossroads
+        //    (never stalling non-PV Cut/All nodes!).
         let allow_subtree_sb = self.cfg.time_limit_ms == 0 || self.cfg.time_limit_ms > 500;
         let need_stream_b = self.cfg.use_stream_b
             && allow_subtree_sb
+            && is_pv
             && !self.is_helper
             && excluded_move.is_null()
             && out_a_opt.is_some()
             && (depth >= self.cfg.cx_min_depth + 2
-                || (is_pv && depth >= 7)
                 || ((efference_surprise || lh_deep_alert) && depth >= 6));
 
         let mut local_strat: Option<StrategicEntry> = cached_strat_hit;

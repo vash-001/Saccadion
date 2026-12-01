@@ -333,9 +333,9 @@ def counterfactual_noduli_loss(
     # Pairwise counterfactual margin loss: pos_delta >= neg_delta + margin
     margin_gap = pos_delta[:, None] - neg_deltas
     loss_margin = jnp.mean(jax.nn.relu(margin - margin_gap))
-    # Calibrate positive move delta gently with true position expected value
-    true_exp = wdl_target[:, 0] - wdl_target[:, 2]
-    loss_cal = 0.25 * huber_loss(pos_delta, true_exp, delta=0.35)
+    # Calibrate optimal move delta gently around 0.0 (playing the best move maintains eval;
+    # only suboptimal/blunder moves should produce negative Noduli deltas!)
+    loss_cal = 0.35 * huber_loss(pos_delta, jnp.zeros_like(pos_delta), delta=0.20)
     return loss_margin + loss_cal, jnp.mean(margin_gap)
 
 
@@ -541,26 +541,31 @@ def compute_multitask_loss(
         loss_retro_goal = jnp.array(0.0, dtype=jnp.float32)
         retro_goal_recall = jnp.array(0.0, dtype=jnp.float32)
 
-    total = (
-        loss_wdl
-        + 0.65 * loss_policy
-        + 0.40 * loss_pressure
-        + 0.30 * loss_threat
-        + 0.20 * loss_vol
+    # Saccadion-10 80/20 Primary vs. Biological-Auxiliary Hierarchy (paired with PCGrad in train.py):
+    # Primary chess strength (Value + Giant Fiber + PFL3 Policy) is mathematically protected from
+    # gradient conflict against the 14 biological/causal auxiliary sensors!
+    primary_loss = loss_wdl + 0.85 * loss_policy
+    aux_loss = (
+        0.25 * loss_pressure
+        + 0.20 * loss_threat
+        + 0.15 * loss_vol
         + 0.15 * loss_lh
-        + 0.25 * loss_jepa
-        + 0.10 * loss_orth
+        + 0.15 * loss_jepa
+        + 0.08 * loss_orth
         + apl_weight * loss_apl
-        + 0.25 * loss_noduli
-        + 0.65 * loss_causal
-        + 0.12 * loss_vnc2
-        + 0.35 * loss_imbalance
+        + 0.20 * loss_noduli
+        + 0.35 * loss_causal
+        + 0.10 * loss_vnc2
+        + 0.20 * loss_imbalance
         + 0.30 * loss_blunder_repel
         + 0.25 * loss_wm_contrast
         + 0.25 * loss_retro_goal
     )
+    total = primary_loss + aux_loss
     metrics = {
         "total": total,
+        "primary_loss": primary_loss,
+        "aux_loss": aux_loss,
         "wdl_b": loss_wdl_b,
         "wdl_a": loss_wdl_a,
         "gf_loss": loss_gf,

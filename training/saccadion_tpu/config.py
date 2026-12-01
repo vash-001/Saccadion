@@ -98,8 +98,22 @@ class SaccadionConfig:
             num_integrators=16,
             num_broadcasters=16,
             cx_dim=64,
-            cx_max_ticks=6,
+            cx_max_ticks=4,
             seed_rank=32,
+        )
+
+    @classmethod
+    def apex30m(cls) -> "SaccadionConfig":
+        """Saccadion-10 Lean-Apex ~30M parameter tier for Colab Free TPU & 3500+ CPU Elo."""
+        return cls(
+            tier_id=3,
+            acc_dim=1792,
+            stream_b_dim=192,
+            num_integrators=16,
+            num_broadcasters=16,
+            cx_dim=96,
+            cx_max_ticks=4,
+            seed_rank=48,
         )
 
     def lobe_dims_per_hemi(self) -> tuple[int, int, int]:

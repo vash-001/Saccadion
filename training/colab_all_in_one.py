@@ -28,7 +28,7 @@ from pathlib import Path
 
 # ======================== USER CONFIGURATION ========================
 REPO_URL = "https://github.com/vash-001/Saccadion.git"
-MODEL_TIER = "pro"           # "tiny" (smoke test) | "nano" (fast ablation) | "pro" (full 58MB)
+MODEL_TIER = "apex30m"       # "tiny" | "nano" | "pro" (16M) | "apex30m" (~30M Saccadion-10 Lean-Apex!)
 DATA_SOURCE = "auto"         # "auto" (75% Fishtest + 25% Lichess 2000+ [%eval] + Diverse Puzzles + Survival)
 MAX_GAMES = 15000            # 15k Elite games (~1.65M pos + 45k Puzzles + 100k Contrastive — 100% RAM-hot, ZERO disk stutter!)
 MAX_CAUSAL_PUZZLES = 45000   # Balanced across ALL 16 diverse causal/tactical/endgame concepts!
@@ -167,15 +167,16 @@ def main() -> None:
         if not (shard_dir / "train_random_contrastive.sacc").exists():
             generate_blunder_brilliant_shard(shard_dir, max_samples=60000)
 
-    # 7. Launch Smart Epoch-by-Epoch Causal TPU Training with 50x FastCache, 20Hz HUD, & CPU Arena
+    # 7. Launch Smart Epoch-by-Epoch Causal TPU Training with 50x FastCache, PCGrad, Persistent dFB Replay, & CPU Arena
     cfg = {
         "tiny": SaccadionConfig.tiny,
         "nano": SaccadionConfig.nano,
         "pro": SaccadionConfig.pro,
+        "apex30m": SaccadionConfig.apex30m,
     }[MODEL_TIER]()
 
-    ckpt_dir = persist_root / f"checkpoints_{MODEL_TIER}_v9_2_nnue"
-    export_dir = persist_root / f"exports_{MODEL_TIER}_v9_2_nnue"
+    ckpt_dir = persist_root / f"checkpoints_{MODEL_TIER}_v10_apex"
+    export_dir = persist_root / f"exports_{MODEL_TIER}_v10_apex"
     fast_cache = Path("/content/sacc_cache") if in_colab else (data_dir / "cache")
 
     _, history = train_saccadion_smart(

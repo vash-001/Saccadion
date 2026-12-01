@@ -19,8 +19,8 @@ pub const GRAPH_EDGE_TYPES: usize = 6;
 /// Exact architectural dimensions matching FlyWire v783 biological ratios.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelConfig {
-    pub tier_id: u32,             // 0 = Tiny (test), 1 = Nano, 2 = Pro
-    pub sparse_input_dim: usize,  // 12,544 (16*768 HalfKA + 256 FullRays)
+    pub tier_id: u32,             // 0 = Tiny (test), 1 = Nano, 2 = Pro (16M), 3 = Apex30M (~30M)
+    pub sparse_input_dim: usize,  // 13,568 (16*768 HalfKA + 256 FullRays + 1024 LC4/LPLC2 Threat-Edges)
     pub acc_dim: usize,           // Per-hemisphere accumulator / Kenyon Cell count
     pub flyhash_claws: usize,     // Sparse claw fan-in per gamma/apbp KC (Dasgupta 2017: ~6-8)
     pub flyhash_seed: u64,        // Deterministic PRNG seed for identical Rust/JAX claw wiring
@@ -82,13 +82,13 @@ impl ModelConfig {
             num_broadcasters: 16,
             cx_sectors: 16,
             cx_dim: 32,
-            cx_max_ticks: 6,
+            cx_max_ticks: 4,
             num_creative_plans: 4,
             seed_rank: 32,
         }
     }
 
-    /// Full CPU Stockfish-18 challenger tier (~25-55M sparse + ~6M weight-tied recurrent dense).
+    /// Full CPU Stockfish-18 challenger tier (~14M sparse + ~2M weight-tied recurrent dense).
     pub fn pro() -> Self {
         Self {
             tier_id: 2,
@@ -106,9 +106,34 @@ impl ModelConfig {
             num_broadcasters: 16,
             cx_sectors: 16,
             cx_dim: 64,
-            cx_max_ticks: 6,
+            cx_max_ticks: 4,
             num_creative_plans: 4,
             seed_rank: 32,
+        }
+    }
+
+    /// Saccadion-10 Lean-Apex ~30M parameter tier optimized for Colab Free TPU & 3500+ CPU search:
+    /// ~25.5M sparse (acc_dim=1792, ab=672, gamma=896, apbp=224) + ~4.8M dense (D=192, CX=16x96, T=4).
+    pub fn apex30m() -> Self {
+        Self {
+            tier_id: 3,
+            sparse_input_dim: STREAM_A_SPARSE_DIM,
+            acc_dim: 1792,
+            flyhash_claws: 8,
+            flyhash_seed: 0x5ACC_AD10_F174_A541,
+            mbon_dim: 32,
+            num_phase_stacks: 8,
+            lh_input_dim: LATERAL_HORN_DIM,
+            lh_hidden_dim: 32,
+            sq_feat_dim: STREAM_B_SQ_FEAT_DIM,
+            stream_b_dim: 192,
+            num_integrators: 16,
+            num_broadcasters: 16,
+            cx_sectors: 16,
+            cx_dim: 96,
+            cx_max_ticks: 4,
+            num_creative_plans: 4,
+            seed_rank: 48,
         }
     }
 
