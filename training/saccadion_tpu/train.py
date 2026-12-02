@@ -317,6 +317,10 @@ def build_freeze_thaw_schedule(
             s = m_ft
         elif k.startswith("meta_") or k == "a_plastic_to_mbon":
             s = m_da
+        elif k == "a_claw_weight":
+            # 3-Timescale Lobe Isolation: keep FlyHash claws gentle in static training so they
+            # specialize for fast gamma/apbp adaptation inside trajectory Meta-DA scans!
+            s = 0.25 * m_ft
         elif k.startswith("b_wm_"):
             s = m_wm
         elif k.startswith(("b_shunt", "b_lc", "b_optic", "b_opt_", "b_ama_", "b_gnn_", "b_retro_")):
@@ -881,11 +885,29 @@ def train_saccadion_smart(
             )
             _, pred_z2 = predict_minimax_world_model(cur_p, out_b0, tbatch["top4_moves"][:, 0, 0])
             _, pred_z4 = predict_minimax_world_model(cur_p, out_b2, tbatch["top4_moves"][:, 2, 0])
-            loss_jepa = 0.5 * (
-                jepa_vicreg_loss(pred_z2, out_b2["global_latent"])
-                + jepa_vicreg_loss(pred_z4, out_b4["global_latent"])
+
+            # Saccadion-10.2 Chained 4-Ply Latent Graph Rollout Supervision (matches Rust 4-ply rollout!):
+            # Rolls pred_z2 -> z_3 (via committed_goal) -> z_4 (via -opp_act) and supervises WDL(z_4)!
+            g_act = jnp.tanh(0.85 * jax.lax.stop_gradient(out_b0["committed_goal"]))
+            wm3_in = jnp.concatenate([pred_z2, g_act], axis=-1)
+            h3 = jax.nn.silu(jnp.einsum("bi,hi->bh", wm3_in, cur_p["b_wm_w1"]) + cur_p["b_wm_b1"])
+            z_3 = pred_z2 + 0.75 * jnp.einsum("bh,oh->bo", h3, cur_p["b_wm_w2"])
+            opp3 = jnp.tanh(jnp.einsum("bg,cg->bc", z_3, cur_p["b_wm_opp_w"]) + cur_p["b_wm_opp_b"])
+            wm4_in = jnp.concatenate([z_3, -opp3], axis=-1)
+            h4 = jax.nn.silu(jnp.einsum("bi,hi->bh", wm4_in, cur_p["b_wm_w1"]) + cur_p["b_wm_b1"])
+            pred_z4_chain = z_3 + 0.75 * jnp.einsum("bh,oh->bo", h4, cur_p["b_wm_w2"])
+            w_wdl_sg = jax.lax.stop_gradient(cur_p["b_wdl_w"])
+            b_wdl_sg = jax.lax.stop_gradient(cur_p["b_wdl_b"])
+            wdl_z4_logits = jnp.einsum("bg,kg->bk", pred_z4_chain, w_wdl_sg) + b_wdl_sg
+            loss_wm4_wdl = soft_kl_loss(wdl_z4_logits, tbatch["wdl_target"][:, 4])
+
+            loss_jepa = (
+                0.40 * jepa_vicreg_loss(pred_z2, out_b2["global_latent"])
+                + 0.35 * jepa_vicreg_loss(pred_z4, out_b4["global_latent"])
+                + 0.25 * jepa_vicreg_loss(pred_z4_chain, out_b4["global_latent"])
+                + 0.50 * loss_wm4_wdl
             )
-            return loss_traj + loss_apl + 0.30 * loss_jepa, {
+            return loss_traj + loss_apl + 0.35 * loss_jepa, {
                 "meta_loss": loss_traj,
                 "jepa_loss": loss_jepa,
                 "adapt_gain": adapt_gain,
@@ -893,10 +915,10 @@ def train_saccadion_smart(
             }
 
         (_, m), grads = jax.value_and_grad(meta_loss_fn, has_aux=True)(p)
-        # Strict Meta-DA & World-Model Isolation: NEVER perturb calibrated HalfKA, Giant Fiber,
-        # Optic, or Policy weights during trajectory scan (eliminates post-Epoch-10 Elo dip!)
+        # Strict 3-Timescale Meta-DA & World-Model Isolation:
+        # Trains ONLY fast-adaptation & 4-ply World Model params during trajectory scans!
         grads = {
-            k: (g if (k.startswith(("meta_", "b_wm_")) or k == "a_plastic_to_mbon") else jnp.zeros_like(g))
+            k: (g if (k.startswith(("meta_", "b_wm_")) or k in ("a_plastic_to_mbon", "a_claw_weight")) else jnp.zeros_like(g))
             for k, g in grads.items()
         }
         updates, new_ost = tx.update(grads, ost, p)
@@ -1071,7 +1093,7 @@ def train_saccadion_smart(
             dfb_pool_path = checkpoint_dir / "dfb_replay_pool.sacc"
             if (
                 epoch >= 3
-                and last_gf_mae < 95.0
+                and last_gf_mae < 180.0
                 and best_saccnet_path.exists()
                 and rust_uci_bin is not None
             ):
@@ -1123,7 +1145,7 @@ def train_saccadion_smart(
                                         params_dev, ema_dev, opt_dev, b_sp, apl_target, apl_weight, sp_key, sp_scales
                                     )
                                 replay_batches_run += 1
-                                if replay_batches_run >= 48:
+                                if replay_batches_run >= 128:
                                     break
                             print(
                                 f"  [dFB Persistent Replay] Trained {replay_batches_run} active batches "

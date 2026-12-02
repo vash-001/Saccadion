@@ -30,12 +30,12 @@ from pathlib import Path
 REPO_URL = "https://github.com/vash-001/Saccadion.git"
 MODEL_TIER = "apex30m"       # "tiny" | "nano" | "pro" (16M) | "apex30m" (~30M Saccadion-10 Lean-Apex!)
 DATA_SOURCE = "auto"         # "auto" (75% Fishtest + 25% Lichess 2000+ [%eval] + Diverse Puzzles + Survival)
-MAX_GAMES = 15000            # 15k Elite games (~1.65M pos + 45k Puzzles + 100k Contrastive — 100% RAM-hot, ZERO disk stutter!)
+MAX_GAMES = 25000            # 25k Surgical-Filtered Elite games (~2.5M clean evaluated pos + 45k Puzzles + 100k Contrastive)
 MAX_CAUSAL_PUZZLES = 45000   # Balanced across ALL 16 diverse causal/tactical/endgame concepts!
-EPOCHS = 15                  # Crisp anti-overfit schedule + 2-Layer CReLU NNUE Giant Fiber!
-BATCH_SIZE = 512             # Full ~3,200 optimizer updates/epoch for sharp HalfKA + 2L Giant Fiber!
-LR_MUON = 3.0e-3             # Calibrated Muon peak LR
-LR_ADAMW = 5.0e-4            # Calibrated AdamW peak LR for 2-Layer CReLU Giant Fiber + HalfKA!
+EPOCHS = 10                  # 10-epoch Iterative Fly-Evolution generation (zero static overfitting; resume across Colab accounts!)
+BATCH_SIZE = 512             # Crisp optimizer updates/epoch for 30M Apex30M + 2L Giant Fiber!
+LR_MUON = 2.5e-3             # Calibrated Muon peak LR for 30M Apex30M
+LR_ADAMW = 4.0e-4            # Calibrated AdamW peak LR for 30M HalfKA + 2L CReLU Giant Fiber!
 BUILD_RUST_TOOLS = True      # Builds Pure-Rust pre-decoder + UCI engine once & caches on Drive!
 ENABLE_CPU_ARENA = True      # Background Stockfish sparring on idle CPU cores -> REAL ELO!
 LIVE_HUD_HZ = 1.0            # Silky 1 Hz Zorynto Hakuji x Akane cockpit (zero browser/WebSocket lag!)

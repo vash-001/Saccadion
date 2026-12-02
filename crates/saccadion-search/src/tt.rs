@@ -175,6 +175,7 @@ pub struct StrategicEntry {
     pub centrifugal_kc_mask: Vec<f32>,
     pub committed_goal: Vec<f32>,
     pub retro_goal_saliency: [f32; 64],
+    pub active_subgraph_mask: u64,
 }
 
 pub struct StrategicTT {
@@ -220,6 +221,7 @@ impl StrategicTT {
             centrifugal_kc_mask: out.centrifugal_kc_mask.clone(),
             committed_goal: out.committed_goal.clone(),
             retro_goal_saliency: out.retro_goal_saliency,
+            active_subgraph_mask: out.active_subgraph_mask,
         });
     }
 }

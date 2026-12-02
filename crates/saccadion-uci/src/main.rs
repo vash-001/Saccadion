@@ -84,6 +84,10 @@ fn print_bio_eval(engine: &mut SearchEngine, pos: &mut Position) {
         out_b.deep_cp, out_b.ticks_used, engine.weights.cfg.cx_max_ticks, out_b.pfl2_sharpness, novelty
     );
     println!(
+        "Active Subgraph    : {}/64 critical squares (4-Ply Latent Graph Rollout active)",
+        out_b.active_subgraph_mask.count_ones()
+    );
+    println!(
         "Pressure (10-20ply): mob_col={:+.2} ent={:+.2} king={:+.2} space={:+.2} proph={:+.2}",
         out_b.strategic_pressure[0],
         out_b.strategic_pressure[1],
@@ -147,6 +151,8 @@ fn pack_selfplay_record(
     wdl: [f32; 3],
     best_mv: Move,
     next_mv: Move,
+    top4_moves: [u16; 4],
+    top4_probs: [u16; 4],
 ) -> [u8; 128] {
     let mut buf = [0u8; 128];
     for sq in 0..64 {
@@ -179,8 +185,10 @@ fn pack_selfplay_record(
     };
     buf[48..50].copy_from_slice(&b_u16.to_le_bytes());
     buf[50..52].copy_from_slice(&n_u16.to_le_bytes());
-    buf[52..54].copy_from_slice(&b_u16.to_le_bytes());
-    buf[60..62].copy_from_slice(&65535u16.to_le_bytes());
+    for k in 0..4 {
+        buf[52 + k * 2..54 + k * 2].copy_from_slice(&top4_moves[k].to_le_bytes());
+        buf[60 + k * 2..62 + k * 2].copy_from_slice(&top4_probs[k].to_le_bytes());
+    }
     let (tm_s, tm_o) = extract_threat_masks(pos);
     buf[112..120].copy_from_slice(&tm_s.to_le_bytes());
     buf[120..128].copy_from_slice(&tm_o.to_le_bytes());
@@ -226,9 +234,9 @@ fn run_selfplay(weights_path: &Path, out_path: &Path, num_games: usize, depth: i
                         let pick = (splitmix64(&mut rng) as usize) % legal.len();
                         pos.make_move(legal.as_slice()[pick]);
                     }
-                    let mut samples: Vec<(Position, Move, i32, Color)> = Vec::new();
+                    let mut samples: Vec<(Position, Move, i32, Color, [u16; 4], [u16; 4])> = Vec::new();
                     let mut white_outcome = 0.5f32;
-                    for _ply in 0..160 {
+                    for ply in 0..160 {
                         if pos.halfmove_clock >= 100 || pos.is_insufficient_material() || pos.is_repetition() {
                             white_outcome = 0.5;
                             break;
@@ -255,8 +263,45 @@ fn run_selfplay(weights_path: &Path, out_path: &Path, num_games: usize, depth: i
                             break;
                         }
                         let is_quiet = !pos.in_check() && !mv.is_capture() && !mv.is_promotion();
-                        if is_quiet && res.score_cp.abs() < 1500 {
-                            samples.push((pos.clone(), mv, res.score_cp, pos.side_to_move));
+                        let in_battleground = res.score_cp.abs() < 650 || (ply % 4 == 0);
+                        if is_quiet && res.score_cp.abs() < 1500 && in_battleground {
+                            // Build Top-4 Soft Policy Distribution (ending 1-hot Policy overfitting!):
+                            // Slot 0 = deep-search best_move (68% weight); Slots 1..3 = top distinct
+                            // PFL3 strategic alternatives from StrategicTT (32% weight).
+                            let b_u16 = ((mv.from_sq().index() as u16) << 6) | (mv.to_sq().index() as u16);
+                            let mut t4_m = [b_u16, 0, 0, 0];
+                            let mut t4_p = [65535u16, 0, 0, 0];
+                            if let Some(st) = engine.strategic_tt.probe(pos.hash) {
+                                let mut alts: [(u16, f32); 3] = [(0, 0.0); 3];
+                                let mut n_alt = 0usize;
+                                let mut alt_sum = 0.0f32;
+                                for pm in &st.top_moves {
+                                    let u = ((pm.mv.from_sq().index() as u16) << 6) | (pm.mv.to_sq().index() as u16);
+                                    if u != b_u16 && n_alt < 3 {
+                                        let w = pm.prob.max(0.01);
+                                        alts[n_alt] = (u, w);
+                                        alt_sum += w;
+                                        n_alt += 1;
+                                    }
+                                }
+                                if n_alt > 0 && alt_sum > 0.0 {
+                                    let p0 = 44564u16; // ~0.68
+                                    let rem = 65535u16 - p0;
+                                    let mut used = 0u16;
+                                    t4_p[0] = p0;
+                                    for k in 0..n_alt {
+                                        t4_m[1 + k] = alts[k].0;
+                                        let pk = if k + 1 == n_alt {
+                                            rem.saturating_sub(used)
+                                        } else {
+                                            ((rem as f32) * (alts[k].1 / alt_sum)).round() as u16
+                                        };
+                                        t4_p[1 + k] = pk;
+                                        used = used.saturating_add(pk);
+                                    }
+                                }
+                            }
+                            samples.push((pos.clone(), mv, res.score_cp, pos.side_to_move, t4_m, t4_p));
                         }
                         if res.score_cp.abs() > MATE_THRESHOLD - 100 {
                             white_outcome = if (res.score_cp > 0) == (pos.side_to_move == Color::White) {
@@ -269,7 +314,7 @@ fn run_selfplay(weights_path: &Path, out_path: &Path, num_games: usize, depth: i
                         pos.make_move(mv);
                     }
                     for i in 0..samples.len() {
-                        let (ref p, mv, sc, stm) = samples[i];
+                        let (ref p, mv, sc, stm, t4_m, t4_p) = samples[i];
                         let s_wdl = cp_to_wdl_probs(sc as f32);
                         let g_w = if stm == Color::White { white_outcome } else { 1.0 - white_outcome };
                         let g_wdl = if g_w > 0.75 {
@@ -289,7 +334,7 @@ fn run_selfplay(weights_path: &Path, out_path: &Path, num_games: usize, depth: i
                             .filter(|s2| s2.3 == stm)
                             .map(|s2| s2.1)
                             .unwrap_or(Move::NULL);
-                        local_recs.push(pack_selfplay_record(p, blend, mv, next_mv));
+                        local_recs.push(pack_selfplay_record(p, blend, mv, next_mv, t4_m, t4_p));
                     }
                 }
                 local_recs
@@ -452,7 +497,7 @@ fn main() {
         }
         match tokens[0] {
             "uci" => {
-                println!("id name Saccadion 9.0 (Drosophila 2L-NNUE-GF+RetroGraph)");
+                println!("id name Saccadion 10.3 (Drosophila DN-Neuromod-Graph)");
                 println!("id author Saccadion Research Team");
                 println!("option name Hash type spin default {} min 1 max 4096", hash_mb);
                 println!("option name Threads type spin default {} min 1 max 64", default_threads);

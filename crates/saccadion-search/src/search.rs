@@ -115,6 +115,71 @@ pub struct SearchResult {
     pub pv: Vec<Move>,
 }
 
+/// Saccadion-10.3 Drosophila Descending-Neuron (DN) Neuromodulatory Search Controller:
+/// Replaces blind hardcoded Stockfish constants (120 cp futility, 0.50 LMR, 0.45 laser)
+/// with live context-dependent & homeostatic Octopamine/GABA/Serotonin gates!
+///
+/// Biological feedback loop:
+/// - LMR Re-Search Surprise (s > alpha after reduction) -> PPL1 arousal (octopamine_gain ↑):
+///   widens futility margins and softens LMR to prevent tactical blindness.
+/// - Clean Fail-Low / Calm Cutoffs -> Homeostatic GABA inhibition (octopamine_gain ↓):
+///   tightens futility margins and sharpens LMR to dive deeper in quiet positions!
+/// - Extension Budget Ratio -> Serotonin persistence gate:
+///   auto-regulates Narrow Graph-Laser threshold to dive deep without search explosion.
+#[derive(Copy, Clone, Debug)]
+struct DnNeuromodController {
+    octopamine_gain: f32,
+    ema_research_rate: f32,
+    ema_ext_rate: f32,
+}
+
+impl DnNeuromodController {
+    #[inline(always)]
+    fn new(base_octopamine: f32) -> Self {
+        Self {
+            octopamine_gain: base_octopamine.clamp(0.70, 1.40),
+            ema_research_rate: 0.11,
+            ema_ext_rate: 0.03,
+        }
+    }
+
+    #[inline(always)]
+    fn record_lmr_outcome(&mut self, researched: bool) {
+        let obs = if researched { 1.0f32 } else { 0.0f32 };
+        self.ema_research_rate = 0.985 * self.ema_research_rate + 0.015 * obs;
+        if self.ema_research_rate > 0.14 {
+            self.octopamine_gain = (self.octopamine_gain + 0.008).min(1.55);
+        } else if self.ema_research_rate < 0.08 {
+            self.octopamine_gain = (self.octopamine_gain - 0.004).max(0.68);
+        }
+    }
+
+    #[inline(always)]
+    fn record_extension(&mut self, extended: bool) {
+        let obs = if extended { 1.0f32 } else { 0.0f32 };
+        self.ema_ext_rate = 0.992 * self.ema_ext_rate + 0.008 * obs;
+    }
+
+    #[inline(always)]
+    fn futility_margin(&self, depth: i32, improving: bool, pfl2: f32, lh_alert: bool) -> i32 {
+        let arousal = self.octopamine_gain
+            * (0.75 + 0.55 * pfl2)
+            * if lh_alert { 1.35 } else { 1.0 };
+        ((110.0 * depth as f32 * arousal) as i32) + if improving { 55 } else { 0 }
+    }
+
+    #[inline(always)]
+    fn lmr_slope(&self, pfl2: f32) -> f32 {
+        ((0.58 - 0.16 * pfl2) / self.octopamine_gain.sqrt()).clamp(0.34, 0.70)
+    }
+
+    #[inline(always)]
+    fn laser_sharpness_thresh(&self, serotonin: f32) -> f32 {
+        let pressure = (self.ema_ext_rate - 0.04).max(0.0) * 4.0;
+        ((0.42 + pressure) / serotonin.clamp(0.70, 1.40)).clamp(0.30, 0.75)
+    }
+}
+
 /// Thread-local Parallel DNp worker state executing lock-free search over shared weights & TT.
 struct DnpWorker {
     weights: Arc<SaccadionWeights>,
@@ -122,6 +187,7 @@ struct DnpWorker {
     ws_a: StreamAWorkspace,
     plasticity: DopaminePlasticityState,
     strategic_tt: StrategicTT,
+    dn_ctrl: DnNeuromodController,
     stop_flag: Arc<AtomicBool>,
     helper_stop: Arc<AtomicBool>,
     shared_nodes: Arc<AtomicU64>,
@@ -176,6 +242,7 @@ impl DnpWorker {
             ws_a,
             plasticity,
             strategic_tt: StrategicTT::new(512),
+            dn_ctrl: DnNeuromodController::new(cfg.octopamine),
             stop_flag,
             helper_stop,
             shared_nodes,
@@ -626,6 +693,7 @@ impl DnpWorker {
 
         // Depth-30 Causal Laser: PFL2 Sharpness-driven extension on critical turning points (up to ply 30!)
         let pfl2_sharpness = local_strat.as_ref().map(|s| s.pfl2_sharpness).unwrap_or(0.5);
+        let active_subgraph = local_strat.as_ref().map(|s| s.active_subgraph_mask).unwrap_or(0);
         if is_pv && pfl2_sharpness > 0.72 && !in_check && ply < 30 && depth >= 3 {
             depth += 1;
         }
@@ -730,13 +798,20 @@ impl DnpWorker {
             }
             let (mv, _, pfl3_rank, noduli_delta, cur_pc_to, vic_idx) = scored_moves[move_idx];
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
+            let rel_from = mv.from_sq().relative_to(stm_color).index();
+            let rel_to = mv.to_sq().relative_to(stm_color).index();
+            let on_graph_edge = active_subgraph != 0
+                && (((active_subgraph >> rel_from) & 1) != 0 || ((active_subgraph >> rel_to) & 1) != 0);
+            let on_graph_core = active_subgraph != 0
+                && (((active_subgraph >> rel_from) & 1) != 0 && ((active_subgraph >> rel_to) & 1) != 0);
 
             // Late Move Pruning (LMP), Futility Pruning, & Main-Search SEE Pruning
-            // Strictly immune for PV, checks, Lateral Horn alerts, and top-3 PFL3 creative moves!
+            // Strictly immune for PV, checks, Lateral Horn alerts, Active Graph Core, and top-3 PFL3 moves!
             if !is_pv
                 && !in_check
                 && move_idx > 0
                 && !lh_tactical_alert
+                && !on_graph_core
                 && pfl3_rank >= 3
                 && best_score > -MATE_THRESHOLD + 256
             {
@@ -745,7 +820,12 @@ impl DnpWorker {
                     if depth <= 4 && move_idx >= lmp_limit {
                         continue;
                     }
-                    let fut_margin = 120 * depth + if improving { 60 } else { 0 };
+                    let fut_margin = self.dn_ctrl.futility_margin(
+                        depth,
+                        improving,
+                        pfl2_sharpness,
+                        lh_deep_alert,
+                    );
                     if depth <= 3 && static_eval + fut_margin <= alpha {
                         continue;
                     }
@@ -754,9 +834,12 @@ impl DnpWorker {
                 }
             }
 
-            // Depth-30 Causal Laser Extensions:
-            // 1) Singular & Double-Singular Extension (diving cleanly up to ply 36-44!)
-            // 2) 7th-Rank Passed-Pawn Laser Extension
+            // Saccadion-10.2 Narrow Graph-Laser Deepening:
+            // Dives cleanly to Depth 25-42 on forcing critical lines without exploding the tree:
+            // 1) Singular & Double-Singular Extension (up to ply 44)
+            // 2) Single-Reply / Forced Evasion Extension (<= 2 legal replies while in check)
+            // 3) 7th-Rank Passed-Pawn Laser Extension
+            // 4) Graph-Core Selective Extension + Critical-Square Recapture Extension
             let mut ext = 0i32;
             if depth >= 7
                 && ply > 0
@@ -792,12 +875,26 @@ impl DnpWorker {
                 } else if s_beta >= beta {
                     return s_beta;
                 }
+            } else if ply < 42 && (n_moves == 1 || (in_check && n_moves <= 2 && move_idx == 0)) {
+                // Forced / Single-Reply Laser Extension
+                ext = 1;
             } else if ply < 36
                 && pos.piece_at(mv.from_sq()).map(|(_, p)| p == Piece::Pawn).unwrap_or(false)
                 && mv.to_sq().relative_to(stm_color).rank() == 6
             {
                 ext = 1;
+            } else if is_pv
+                && depth >= 4
+                && ply < 38
+                && on_graph_core
+                && ((pfl3_rank < 2
+                    && pfl2_sharpness > self.dn_ctrl.laser_sharpness_thresh(self.cfg.serotonin))
+                    || (mv.is_capture() && !prev_move.is_null() && mv.to_sq() == prev_move.to_sq()))
+            {
+                // Neuro-Graph Selective Deepening modulated by Serotonin DN gate!
+                ext = 1;
             }
+            self.dn_ctrl.record_extension(ext > 0);
 
             if is_quiet && n_quiets_tried < 64 {
                 quiets_tried[n_quiets_tried] = (mv, cur_pc_to);
@@ -842,10 +939,11 @@ impl DnpWorker {
                     &mut child_pv,
                 )
             } else {
-                // Logarithmic LMR modulated by PFL3 top-3 immunity, PFL2 sharpness, History, & Lateral Horn veto
+                // DN-Neuromodulated Logarithmic LMR (Octopamine/GABA homeostatic slope + Graph-Guided LMR)
                 let mut r = 0i32;
                 if depth >= 3 && move_idx >= 3 && is_quiet && !in_check && !gives_check {
-                    let log_r = ((depth as f32).ln() * ((move_idx + 1) as f32).ln() * 0.50) as i32;
+                    let slope = self.dn_ctrl.lmr_slope(pfl2_sharpness);
+                    let log_r = ((depth as f32).ln() * ((move_idx + 1) as f32).ln() * slope) as i32;
                     r = log_r.max(1);
                     if !improving {
                         r += 1;
@@ -855,6 +953,13 @@ impl DnpWorker {
                     r -= (hist_v / 5000).clamp(-2, 2);
                     if pfl3_rank < 3 {
                         r = (r - 3).max(0);
+                    }
+                    // Saccadion-10.1 Graph-Guided LMR:
+                    // Protect quiet moves along the Active Neural Subgraph; prune off-graph noise!
+                    if on_graph_core {
+                        r = (r - 1).max(0);
+                    } else if active_subgraph != 0 && !on_graph_edge && pfl3_rank >= 3 {
+                        r += 1;
                     }
                     if pfl2_sharpness < 0.30 {
                         r += 1;
@@ -884,6 +989,9 @@ impl DnpWorker {
                     expected_child_eval,
                     &mut child_pv,
                 );
+                if r > 0 {
+                    self.dn_ctrl.record_lmr_outcome(s > alpha);
+                }
                 if s > alpha && r > 0 {
                     child_pv.clear();
                     s = -self.pvs(
@@ -1290,6 +1398,7 @@ impl SearchEngine {
                 DopaminePlasticityState::new(&self.weights.cfg),
             ),
             strategic_tt: std::mem::replace(&mut self.strategic_tt, StrategicTT::new(16)),
+            dn_ctrl: DnNeuromodController::new(cfg.octopamine),
             stop_flag: Arc::clone(&self.stop_flag),
             helper_stop: Arc::clone(&helper_stop),
             shared_nodes: Arc::clone(&helper_nodes),

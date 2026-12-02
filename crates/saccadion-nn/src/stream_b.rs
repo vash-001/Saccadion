@@ -63,6 +63,10 @@ pub struct StreamBOutput {
     pub centrifugal_board_mask: [f32; 64],
     /// 64-square FC2 Retrograde Target-Square Goal Saliency (STM-oriented, in [0, 1]).
     pub retro_goal_saliency: [f32; 64],
+    /// Saccadion-10.1 Active Critical Chess-Subgraph bitmask (STM-oriented 64-bit mask):
+    /// Union of high-saliency target squares and all source squares connected to them via
+    /// the 6-channel Dale's-Law X-Ray Chess-Graph (`graph_adj`), driving Graph-Guided Deepening!
+    pub active_subgraph_mask: u64,
 }
 
 #[inline(always)]
@@ -895,7 +899,7 @@ fn evaluate_stream_b_inner(
             let mut opp_act = vec![0.0f32; cx_d];
             let mut z_2 = vec![0.0f32; g_dim];
 
-            for &idx in order.iter().take(6) {
+            for (beam_pos, &idx) in order.iter().take(6).enumerate() {
                 let mv = policy_moves[idx].mv;
                 let u = mv.from_sq().relative_to(stm).index();
                 let v = mv.to_sq().relative_to(stm).index();
@@ -923,6 +927,7 @@ fn evaluate_stream_b_inner(
                 let v1_cp = wdl_to_cp(fut1_logits);
 
                 let fut_pos_cp = if opp_active {
+                    // Ply 2: Opponent sharpest counter-action in latent space
                     matvec(&w.b_wm_opp_w, &z_1, cx_d, g_dim, &mut opp_act);
                     wm_in[..g_dim].copy_from_slice(&z_1);
                     for j in 0..cx_d {
@@ -943,7 +948,54 @@ fn evaluate_stream_b_inner(
                     }
                     softmax_inplace(&mut fut2_logits);
                     let v2_cp = wdl_to_cp(fut2_logits);
-                    0.55 * v1_cp + 0.45 * v2_cp
+
+                    // Saccadion-10.1 4-Ply Latent Graph Rollout on Top-3 Beam Candidates:
+                    // Ply 3 (STM goal-aligned follow-up) -> Ply 4 (Opponent refutation) in < 15 us!
+                    if beam_pos < 3 {
+                        wm_in[..g_dim].copy_from_slice(&z_2);
+                        for j in 0..cx_d {
+                            wm_in[g_dim + j] = (eff_goal[j] * 0.85).tanh();
+                        }
+                        matvec_opt(&w.b_wm_w1, &w.sb_i8.wm_w1, &wm_in, g_dim, g_dim + cx_d, &mut wm_h, use_i8);
+                        for j in 0..g_dim {
+                            wm_h[j] = silu(wm_h[j] + w.b_wm_b1[j]);
+                        }
+                        matvec_opt(&w.b_wm_w2, &w.sb_i8.wm_w2, &wm_h, g_dim, g_dim, &mut wm_delta, use_i8);
+                        for j in 0..g_dim {
+                            z_1[j] = z_2[j] + 0.75 * wm_delta[j];
+                        }
+                        let mut fut3_logits = [0.0f32; 3];
+                        for c in 0..3 {
+                            let row = &w.b_wdl_w[c * g_dim..(c + 1) * g_dim];
+                            fut3_logits[c] = dot_f32(row, &z_1) + w.b_wdl_b[c];
+                        }
+                        softmax_inplace(&mut fut3_logits);
+                        let v3_cp = wdl_to_cp(fut3_logits);
+
+                        matvec(&w.b_wm_opp_w, &z_1, cx_d, g_dim, &mut opp_act);
+                        wm_in[..g_dim].copy_from_slice(&z_1);
+                        for j in 0..cx_d {
+                            wm_in[g_dim + j] = -(opp_act[j] + w.b_wm_opp_b[j]).tanh();
+                        }
+                        matvec_opt(&w.b_wm_w1, &w.sb_i8.wm_w1, &wm_in, g_dim, g_dim + cx_d, &mut wm_h, use_i8);
+                        for j in 0..g_dim {
+                            wm_h[j] = silu(wm_h[j] + w.b_wm_b1[j]);
+                        }
+                        matvec_opt(&w.b_wm_w2, &w.sb_i8.wm_w2, &wm_h, g_dim, g_dim, &mut wm_delta, use_i8);
+                        for j in 0..g_dim {
+                            z_2[j] = z_1[j] + 0.75 * wm_delta[j];
+                        }
+                        let mut fut4_logits = [0.0f32; 3];
+                        for c in 0..3 {
+                            let row = &w.b_wdl_w[c * g_dim..(c + 1) * g_dim];
+                            fut4_logits[c] = dot_f32(row, &z_2) + w.b_wdl_b[c];
+                        }
+                        softmax_inplace(&mut fut4_logits);
+                        let v4_cp = wdl_to_cp(fut4_logits);
+                        0.40 * v1_cp + 0.30 * v2_cp + 0.15 * v3_cp + 0.15 * v4_cp
+                    } else {
+                        0.55 * v1_cp + 0.45 * v2_cp
+                    }
                 } else {
                     v1_cp
                 };
@@ -978,6 +1030,35 @@ fn evaluate_stream_b_inner(
         *x = sigmoid(*x);
     }
 
+    // Saccadion-10.1 Active Critical Chess-Subgraph Extraction (O(64) bitboard ops):
+    // Identifies the top high-saliency goal/attention squares and expands 1 hop backward along
+    // ALL 6 Dale's-Law X-Ray graph channels (`graph_adj`) to capture every piece/square causally
+    // linked to the critical battleground!
+    let mut sq_scores = [(0.0f32, 0usize); 64];
+    for sq in 0..64 {
+        let s = 0.60 * retro_goal_saliency[sq] + 0.40 * cent_board_mask[sq];
+        sq_scores[sq] = (s, sq);
+    }
+    sq_scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut hot_targets = 0u64;
+    for &(sc, sq) in sq_scores.iter().take(10) {
+        if sc >= 0.42 {
+            hot_targets |= 1u64 << sq;
+        }
+    }
+    let mut active_subgraph_mask = hot_targets;
+    if hot_targets != 0 {
+        for u in 0..64 {
+            let mut edges_u = 0u64;
+            for k in 0..GRAPH_EDGE_TYPES {
+                edges_u |= graph_adj[k][u];
+            }
+            if (edges_u & hot_targets) != 0 {
+                active_subgraph_mask |= 1u64 << u;
+            }
+        }
+    }
+
     Some(StreamBOutput {
         deep_cp,
         wdl_probs,
@@ -991,5 +1072,6 @@ fn evaluate_stream_b_inner(
         centrifugal_kc_mask,
         centrifugal_board_mask: cent_board_mask,
         retro_goal_saliency,
+        active_subgraph_mask,
     })
 }

@@ -46,13 +46,25 @@ pub fn game_to_sacc_records(game: &ParsedGame) -> Vec<SaccRecord> {
     }
 
     // Pass 2: Build rich 128-byte SaccRecords peeking +2, +6, +12, +20 plies ahead
+    // Surgical Data Hygiene (Saccadion-10.2):
+    // 1) If the game carries engine evaluations, drop un-evaluated opening book plies so dead-equal
+    //    book positions are NEVER poisoned with +/-600 cp final game-outcome labels!
+    // 2) Downsample dead mop-up positions (|eval| > 600 cp) by 4x to focus on the battleground.
+    let game_has_any_eval = game.moves.iter().any(|&(_, ev)| ev.is_some());
     let mut records = Vec::with_capacity(n_moves);
     for ply in 0..n_moves {
+        let has_engine_eval = game.moves[ply].1.is_some();
+        if game_has_any_eval && !has_engine_eval {
+            continue;
+        }
+        if has_engine_eval && evals_stm[ply].abs() > 600.0 && (ply % 4 != 0) {
+            continue;
+        }
         let p = &positions[ply];
         let stm = stm_colors[ply];
         let (board_nibbles, meta_flags) = SaccRecord::pack_board(p);
 
-        // Soft WDL blending teacher eval (60%) with true long-horizon game outcome (40%)
+        // Soft WDL blending teacher eval (92%) with true long-horizon game outcome (8%)
         let outcome_stm = if stm == Color::White {
             game.white_result
         } else {
@@ -66,7 +78,6 @@ pub fn game_to_sacc_records(game: &ParsedGame) -> Vec<SaccRecord> {
             [0.08, 0.84, 0.08]
         };
         let eval_wdl = cp_to_wdl_probs(evals_stm[ply]);
-        let has_engine_eval = game.moves[ply].1.is_some();
         // Engine-evaluated Fishtest/Lichess positions carry crisp ground truth (92% eval / 8% outcome!)
         let (w_ev, w_out) = if has_engine_eval { (0.92, 0.08) } else { (0.20, 0.80) };
         let wdl_target = [
