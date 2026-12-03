@@ -396,17 +396,17 @@ def _baseline_d2_move(board: Any, rng: random.Random) -> Any:
 
 
 class _UciProcess:
-    """Minimal, leak-free UCI subprocess wrapper."""
+    """Minimal, leak-free UCI subprocess wrapper with unbuffered select+os.read (zero TextIOWrapper buffer stalls!)."""
 
     def __init__(self, cmd: List[str], options: Optional[Dict[str, str]] = None):
         self.cmd = list(cmd)
+        self._rx_buf = bytearray()
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
         self._send("uci")
         self._read_until("uciok")
@@ -418,7 +418,7 @@ class _UciProcess:
 
     def _send(self, line: str) -> None:
         if self.proc.stdin:
-            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.write((line + "\n").encode("utf-8"))
             self.proc.stdin.flush()
 
     def _read_until(self, token: str, timeout_s: float = 10.0) -> List[str]:
@@ -427,7 +427,18 @@ class _UciProcess:
         lines: List[str] = []
         t0 = time.time()
         use_select = os.name != "nt"
+        fd = self.proc.stdout.fileno() if self.proc.stdout is not None else -1
         while True:
+            # First drain any complete lines already buffered in self._rx_buf (NEVER block on select if data is ready!)
+            while b"\n" in self._rx_buf:
+                nl = self._rx_buf.index(b"\n")
+                raw_ln = bytes(self._rx_buf[:nl])
+                del self._rx_buf[: nl + 1]
+                s = raw_ln.decode("utf-8", errors="ignore").strip()
+                lines.append(s)
+                if s.startswith(token) or token in s:
+                    return lines
+
             rem = timeout_s - (time.time() - t0)
             if rem <= 0.0:
                 if token == "bestmove":
@@ -436,24 +447,24 @@ class _UciProcess:
                     except Exception:
                         pass
                 break
-            if self.proc.stdout is None:
+            if fd < 0:
                 break
             if use_select:
                 try:
-                    ready, _, _ = _select.select([self.proc.stdout], [], [], min(rem, 0.5))
+                    ready, _, _ = _select.select([fd], [], [], min(rem, 0.5))
                     if not ready:
                         if self.proc.poll() is not None:
                             break
                         continue
                 except Exception:
                     pass
-            line = self.proc.stdout.readline()
-            if not line:
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
                 break
-            s = line.strip()
-            lines.append(s)
-            if s.startswith(token) or token in s:
+            if not chunk:
                 break
+            self._rx_buf.extend(chunk)
         return lines
 
     def new_game(self) -> None:
