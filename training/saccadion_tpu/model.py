@@ -731,6 +731,8 @@ def forward_stream_b(
         "pfl2_sharpness": pfl2_sharpness,
         "strategic_pressure": strategic_pressure,
         "creative_plans": plans,
+        "committed_goal": committed_goal,
+        "eff_goal": eff_goal,
         "global_latent": global_vec,  # Used by Action-Conditioned hDelta World Model!
         "aligned_q": aligned_q,       # [B, 64, cx_d] used by hDelta World Model
         "contra_k": contra_k,         # [B, 64, cx_d] used by hDelta World Model

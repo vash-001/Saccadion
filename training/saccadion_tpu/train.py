@@ -887,8 +887,8 @@ def train_saccadion_smart(
             _, pred_z4 = predict_minimax_world_model(cur_p, out_b2, tbatch["top4_moves"][:, 2, 0])
 
             # Saccadion-10.2 Chained 4-Ply Latent Graph Rollout Supervision (matches Rust 4-ply rollout!):
-            # Rolls pred_z2 -> z_3 (via committed_goal) -> z_4 (via -opp_act) and supervises WDL(z_4)!
-            g_act = jnp.tanh(0.85 * jax.lax.stop_gradient(out_b0["committed_goal"]))
+            # Rolls pred_z2 -> z_3 (via eff_goal) -> z_4 (via -opp_act) and supervises WDL(z_4)!
+            g_act = jnp.tanh(0.85 * jax.lax.stop_gradient(out_b0["eff_goal"]))
             wm3_in = jnp.concatenate([pred_z2, g_act], axis=-1)
             h3 = jax.nn.silu(jnp.einsum("bi,hi->bh", wm3_in, cur_p["b_wm_w1"]) + cur_p["b_wm_b1"])
             z_3 = pred_z2 + 0.75 * jnp.einsum("bh,oh->bo", h3, cur_p["b_wm_w2"])
