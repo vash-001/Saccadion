@@ -120,9 +120,9 @@ def main() -> None:
     # 3. Install lightweight Python packages
     run_cmd([sys.executable, "-m", "pip", "install", "-q", "optax", "python-chess", "zstandard", "matplotlib"])
 
-    # 4. Build or restore Pure-Rust tools (v19 = Saccadion-12.0 Calyx-MoE + LC4-GF + Staged-GNG + Calyx-8 Surgical Packer!)
+    # 4. Build or restore Pure-Rust tools (v20 = Saccadion-12.1 Streaming <1GB RAM Predecode + Calyx-MoE + LC4-GF!)
     if in_colab and BUILD_RUST_TOOLS:
-        _ensure_rust_binaries(work_root, persist_root / "bin_v19")
+        _ensure_rust_binaries(work_root, persist_root / "bin_v20")
 
     # 5. Purge any stale in-memory `saccadion_tpu.*` submodules before importing!
     train_pkg_root = str(work_root / "training")

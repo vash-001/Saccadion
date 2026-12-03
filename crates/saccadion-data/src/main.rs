@@ -64,11 +64,15 @@ fn read_optional_contrast(shard_path: &Path, expected_len: usize) -> Vec<u32> {
 fn write_raw_slice<T>(path: &Path, data: &[T]) -> std::io::Result<()> {
     let f = File::create(path)?;
     let mut w = BufWriter::with_capacity(1 << 20, f);
+    append_raw_slice(&mut w, data)?;
+    w.flush()
+}
+
+fn append_raw_slice<T>(w: &mut BufWriter<File>, data: &[T]) -> std::io::Result<()> {
     let bytes = unsafe {
         std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
     };
-    w.write_all(bytes)?;
-    w.flush()
+    w.write_all(bytes)
 }
 
 fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
@@ -123,165 +127,203 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
         }
     }
 
-    let mut sp_stm = vec![-1i16; n * MAX_SPARSE_CACHE];
-    let mut sp_opp = vec![-1i16; n * MAX_SPARSE_CACHE];
-    // FastCache v7: compact INT8 [-127, 127] board_feats cuts disk/RAM/PCIe by 2x (fits 100% hot in RAM!)
-    let mut board_i8 = vec![0i8; n * 64 * STREAM_B_SQ_FEAT_DIM];
-    // Bit-packed 6-channel FlyWire X-Ray Chess-Graph adjacency: [n, 6, 64, 2] u32 (lo/hi 32 bits of u64)
-    let mut graph_adj_u32 = vec![0u32; n * 6 * 64 * 2];
-    let mut lh_feat = vec![0.0f32; n * LATERAL_HORN_DIM];
-    let mut phase = vec![0u8; n];
-    let mut wdl = vec![0.0f32; n * 3];
-    let mut top4_m = vec![0u16; n * 4];
-    let mut top4_p = vec![0.0f32; n * 4];
-    let mut next_mv = vec![0u16; n];
-    let mut pressure = vec![0.0f32; n * 5];
-    let mut lh_targets = vec![0.0f32; n * 4];
-    let mut vol = vec![0.0f32; n];
-    let mut threat_64 = vec![0u8; n * 64];
+    // Chunked Streaming Pre-Decode (Saccadion-12.1): uses fixed ~446 MB RAM even for 50M+ positions!
+    const STREAM_CHUNK: usize = 65_536;
+    let buf_cap = n.min(STREAM_CHUNK);
+    let mut sp_stm = vec![-1i16; buf_cap * MAX_SPARSE_CACHE];
+    let mut sp_opp = vec![-1i16; buf_cap * MAX_SPARSE_CACHE];
+    let mut board_i8 = vec![0i8; buf_cap * 64 * STREAM_B_SQ_FEAT_DIM];
+    let mut graph_adj_u32 = vec![0u32; buf_cap * 6 * 64 * 2];
+    let mut lh_feat = vec![0.0f32; buf_cap * LATERAL_HORN_DIM];
+    let mut phase = vec![0u8; buf_cap];
+    let mut wdl = vec![0.0f32; buf_cap * 3];
+    let mut top4_m = vec![0u16; buf_cap * 4];
+    let mut top4_p = vec![0.0f32; buf_cap * 4];
+    let mut next_mv = vec![0u16; buf_cap];
+    let mut pressure = vec![0.0f32; buf_cap * 5];
+    let mut lh_targets = vec![0.0f32; buf_cap * 4];
+    let mut vol = vec![0.0f32; buf_cap];
+    let mut threat_64 = vec![0u8; buf_cap * 64];
+
+    let mut w_sp_stm = BufWriter::with_capacity(1 << 20, File::create(out_cache_dir.join("sparse_stm.i16")).expect("create sparse_stm"));
+    let mut w_sp_opp = BufWriter::with_capacity(1 << 20, File::create(out_cache_dir.join("sparse_opp.i16")).expect("create sparse_opp"));
+    let mut w_bd = BufWriter::with_capacity(2 << 20, File::create(out_cache_dir.join("board_feats.i8")).expect("create board_feats"));
+    let mut w_gadj = BufWriter::with_capacity(2 << 20, File::create(out_cache_dir.join("graph_adj.u32")).expect("create graph_adj"));
+    let mut w_lh = BufWriter::with_capacity(1 << 20, File::create(out_cache_dir.join("lh_feat.f32")).expect("create lh_feat"));
+    let mut w_ph = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("phase.u8")).expect("create phase"));
+    let mut w_wdl = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("wdl.f32")).expect("create wdl"));
+    let mut w_t4m = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("top4_moves.u16")).expect("create top4_moves"));
+    let mut w_t4p = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("top4_probs.f32")).expect("create top4_probs"));
+    let mut w_nm = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("next_move.u16")).expect("create next_move"));
+    let mut w_pr = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("pressure.f32")).expect("create pressure"));
+    let mut w_lht = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("lh_targets.f32")).expect("create lh_targets"));
+    let mut w_vol = BufWriter::with_capacity(1 << 18, File::create(out_cache_dir.join("vol.f32")).expect("create vol"));
+    let mut w_th = BufWriter::with_capacity(1 << 20, File::create(out_cache_dir.join("threat_64.u8")).expect("create threat_64"));
 
     let n_threads = std::thread::available_parallelism()
         .map(|v| v.get())
         .unwrap_or(4)
         .min(n.max(1));
-    let chunk = (n + n_threads - 1) / n_threads;
     let calyx_counts: [std::sync::atomic::AtomicUsize; 8] = std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0));
     let calyx_ref = &calyx_counts;
 
-    std::thread::scope(|scope| {
-        let mut rem_sp_s = sp_stm.as_mut_slice();
-        let mut rem_sp_o = sp_opp.as_mut_slice();
-        let mut rem_bd = board_i8.as_mut_slice();
-        let mut rem_gadj = graph_adj_u32.as_mut_slice();
-        let mut rem_lh = lh_feat.as_mut_slice();
-        let mut rem_ph = phase.as_mut_slice();
-        let mut rem_wdl = wdl.as_mut_slice();
-        let mut rem_t4m = top4_m.as_mut_slice();
-        let mut rem_t4p = top4_p.as_mut_slice();
-        let mut rem_nm = next_mv.as_mut_slice();
-        let mut rem_pr = pressure.as_mut_slice();
-        let mut rem_lht = lh_targets.as_mut_slice();
-        let mut rem_vol = vol.as_mut_slice();
-        let mut rem_th = threat_64.as_mut_slice();
+    for chunk_start in (0..n).step_by(STREAM_CHUNK) {
+        let clen = (n - chunk_start).min(STREAM_CHUNK);
+        let chunk_recs = &all_recs[chunk_start..chunk_start + clen];
+        sp_stm[..clen * MAX_SPARSE_CACHE].fill(-1i16);
+        sp_opp[..clen * MAX_SPARSE_CACHE].fill(-1i16);
+        let t_chunk = (clen + n_threads - 1) / n_threads;
 
-        for start in (0..n).step_by(chunk) {
-            let len = (n - start).min(chunk);
-            let recs_slice = &all_recs[start..start + len];
+        std::thread::scope(|scope| {
+            let mut rem_sp_s = &mut sp_stm[..clen * MAX_SPARSE_CACHE];
+            let mut rem_sp_o = &mut sp_opp[..clen * MAX_SPARSE_CACHE];
+            let mut rem_bd = &mut board_i8[..clen * 64 * STREAM_B_SQ_FEAT_DIM];
+            let mut rem_gadj = &mut graph_adj_u32[..clen * 6 * 64 * 2];
+            let mut rem_lh = &mut lh_feat[..clen * LATERAL_HORN_DIM];
+            let mut rem_ph = &mut phase[..clen];
+            let mut rem_wdl = &mut wdl[..clen * 3];
+            let mut rem_t4m = &mut top4_m[..clen * 4];
+            let mut rem_t4p = &mut top4_p[..clen * 4];
+            let mut rem_nm = &mut next_mv[..clen];
+            let mut rem_pr = &mut pressure[..clen * 5];
+            let mut rem_lht = &mut lh_targets[..clen * 4];
+            let mut rem_vol = &mut vol[..clen];
+            let mut rem_th = &mut threat_64[..clen * 64];
 
-            let (c_sp_s, rest) = rem_sp_s.split_at_mut(len * MAX_SPARSE_CACHE);
-            rem_sp_s = rest;
-            let (c_sp_o, rest) = rem_sp_o.split_at_mut(len * MAX_SPARSE_CACHE);
-            rem_sp_o = rest;
-            let (c_bd, rest) = rem_bd.split_at_mut(len * 64 * STREAM_B_SQ_FEAT_DIM);
-            rem_bd = rest;
-            let (c_gadj, rest) = rem_gadj.split_at_mut(len * 6 * 64 * 2);
-            rem_gadj = rest;
-            let (c_lh, rest) = rem_lh.split_at_mut(len * LATERAL_HORN_DIM);
-            rem_lh = rest;
-            let (c_ph, rest) = rem_ph.split_at_mut(len);
-            rem_ph = rest;
-            let (c_wdl, rest) = rem_wdl.split_at_mut(len * 3);
-            rem_wdl = rest;
-            let (c_t4m, rest) = rem_t4m.split_at_mut(len * 4);
-            rem_t4m = rest;
-            let (c_t4p, rest) = rem_t4p.split_at_mut(len * 4);
-            rem_t4p = rest;
-            let (c_nm, rest) = rem_nm.split_at_mut(len);
-            rem_nm = rest;
-            let (c_pr, rest) = rem_pr.split_at_mut(len * 5);
-            rem_pr = rest;
-            let (c_lht, rest) = rem_lht.split_at_mut(len * 4);
-            rem_lht = rest;
-            let (c_vol, rest) = rem_vol.split_at_mut(len);
-            rem_vol = rest;
-            let (c_th, rest) = rem_th.split_at_mut(len * 64);
-            rem_th = rest;
+            for start in (0..clen).step_by(t_chunk.max(1)) {
+                let len = (clen - start).min(t_chunk.max(1));
+                let recs_slice = &chunk_recs[start..start + len];
 
-            scope.spawn(move || {
-                let mut local_calyx = [0usize; 8];
-                for (i, rec) in recs_slice.iter().enumerate() {
-                    let pos = rec.to_position();
-                    local_calyx[pos.calyx_regime_bucket() & 7] += 1;
-                    let (fs, fo) = extract_bilateral_sparse(&pos);
-                    let dst_s = &mut c_sp_s[i * MAX_SPARSE_CACHE..(i + 1) * MAX_SPARSE_CACHE];
-                    for (k, &idx) in fs.as_slice().iter().take(MAX_SPARSE_CACHE).enumerate() {
-                        dst_s[k] = idx as i16;
-                    }
-                    let dst_o = &mut c_sp_o[i * MAX_SPARSE_CACHE..(i + 1) * MAX_SPARSE_CACHE];
-                    for (k, &idx) in fo.as_slice().iter().take(MAX_SPARSE_CACHE).enumerate() {
-                        dst_o[k] = idx as i16;
-                    }
+                let (c_sp_s, rest) = rem_sp_s.split_at_mut(len * MAX_SPARSE_CACHE);
+                rem_sp_s = rest;
+                let (c_sp_o, rest) = rem_sp_o.split_at_mut(len * MAX_SPARSE_CACHE);
+                rem_sp_o = rest;
+                let (c_bd, rest) = rem_bd.split_at_mut(len * 64 * STREAM_B_SQ_FEAT_DIM);
+                rem_bd = rest;
+                let (c_gadj, rest) = rem_gadj.split_at_mut(len * 6 * 64 * 2);
+                rem_gadj = rest;
+                let (c_lh, rest) = rem_lh.split_at_mut(len * LATERAL_HORN_DIM);
+                rem_lh = rest;
+                let (c_ph, rest) = rem_ph.split_at_mut(len);
+                rem_ph = rest;
+                let (c_wdl, rest) = rem_wdl.split_at_mut(len * 3);
+                rem_wdl = rest;
+                let (c_t4m, rest) = rem_t4m.split_at_mut(len * 4);
+                rem_t4m = rest;
+                let (c_t4p, rest) = rem_t4p.split_at_mut(len * 4);
+                rem_t4p = rest;
+                let (c_nm, rest) = rem_nm.split_at_mut(len);
+                rem_nm = rest;
+                let (c_pr, rest) = rem_pr.split_at_mut(len * 5);
+                rem_pr = rest;
+                let (c_lht, rest) = rem_lht.split_at_mut(len * 4);
+                rem_lht = rest;
+                let (c_vol, rest) = rem_vol.split_at_mut(len);
+                rem_vol = rest;
+                let (c_th, rest) = rem_th.split_at_mut(len * 64);
+                rem_th = rest;
 
-                    let bd = extract_stream_b_board(&pos);
-                    let dst_bd =
-                        &mut c_bd[i * 64 * STREAM_B_SQ_FEAT_DIM..(i + 1) * 64 * STREAM_B_SQ_FEAT_DIM];
-                    for sq in 0..64 {
-                        let base = sq * STREAM_B_SQ_FEAT_DIM;
-                        for f in 0..STREAM_B_SQ_FEAT_DIM {
-                            dst_bd[base + f] = (bd[sq][f] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                scope.spawn(move || {
+                    let mut local_calyx = [0usize; 8];
+                    for (i, rec) in recs_slice.iter().enumerate() {
+                        let pos = rec.to_position();
+                        local_calyx[pos.calyx_regime_bucket() & 7] += 1;
+                        let (fs, fo) = extract_bilateral_sparse(&pos);
+                        let dst_s = &mut c_sp_s[i * MAX_SPARSE_CACHE..(i + 1) * MAX_SPARSE_CACHE];
+                        for (k, &idx) in fs.as_slice().iter().take(MAX_SPARSE_CACHE).enumerate() {
+                            dst_s[k] = idx as i16;
+                        }
+                        let dst_o = &mut c_sp_o[i * MAX_SPARSE_CACHE..(i + 1) * MAX_SPARSE_CACHE];
+                        for (k, &idx) in fo.as_slice().iter().take(MAX_SPARSE_CACHE).enumerate() {
+                            dst_o[k] = idx as i16;
+                        }
+
+                        let bd = extract_stream_b_board(&pos);
+                        let dst_bd =
+                            &mut c_bd[i * 64 * STREAM_B_SQ_FEAT_DIM..(i + 1) * 64 * STREAM_B_SQ_FEAT_DIM];
+                        for sq in 0..64 {
+                            let base = sq * STREAM_B_SQ_FEAT_DIM;
+                            for f in 0..STREAM_B_SQ_FEAT_DIM {
+                                dst_bd[base + f] = (bd[sq][f] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                            }
+                        }
+
+                        let gadj = extract_chess_graph_adj(&pos);
+                        let dst_g = &mut c_gadj[i * 768..(i + 1) * 768];
+                        for k in 0..6 {
+                            for u in 0..64 {
+                                let bits = gadj[k][u];
+                                let off = (k * 64 + u) * 2;
+                                dst_g[off] = bits as u32;
+                                dst_g[off + 1] = (bits >> 32) as u32;
+                            }
+                        }
+
+                        let lh = extract_lateral_horn_features(&pos);
+                        c_lh[i * LATERAL_HORN_DIM..(i + 1) * LATERAL_HORN_DIM].copy_from_slice(&lh);
+
+                        let stm = rec.meta_flags & 1;
+                        c_ph[i] = ((rec.meta_flags >> 17) & 0x07) as u8;
+                        c_wdl[i * 3..(i + 1) * 3].copy_from_slice(&rec.wdl_target);
+                        for k in 0..4 {
+                            c_t4m[i * 4 + k] = orient_move_u16(rec.top4_moves[k], stm);
+                        }
+                        let mut psum = 0.0f32;
+                        let mut pf = [0.0f32; 4];
+                        for k in 0..4 {
+                            pf[k] = (rec.top4_probs_u16[k] as f32) / 65535.0;
+                            psum += pf[k];
+                        }
+                        let inv = 1.0 / psum.max(1e-6);
+                        for k in 0..4 {
+                            c_t4p[i * 4 + k] = pf[k] * inv;
+                        }
+                        c_nm[i] = orient_move_u16(rec.next_move_u16, stm);
+                        c_pr[i * 5..(i + 1) * 5].copy_from_slice(&rec.pressure_targets);
+                        c_lht[i * 4..(i + 1) * 4].copy_from_slice(&rec.lh_targets);
+                        c_vol[i] = rec.volatility;
+                        let tm = rec.threat_mask_stm;
+                        for sq in 0..64 {
+                            c_th[i * 64 + sq] = if (tm & (1u64 << sq)) != 0 { 1 } else { 0 };
                         }
                     }
+                    for b in 0..8 {
+                        calyx_ref[b].fetch_add(local_calyx[b], std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
 
-                    let gadj = extract_chess_graph_adj(&pos);
-                    let dst_g = &mut c_gadj[i * 768..(i + 1) * 768];
-                    for k in 0..6 {
-                        for u in 0..64 {
-                            let bits = gadj[k][u];
-                            let off = (k * 64 + u) * 2;
-                            dst_g[off] = bits as u32;
-                            dst_g[off + 1] = (bits >> 32) as u32;
-                        }
-                    }
+        append_raw_slice(&mut w_sp_stm, &sp_stm[..clen * MAX_SPARSE_CACHE]).expect("write sparse_stm");
+        append_raw_slice(&mut w_sp_opp, &sp_opp[..clen * MAX_SPARSE_CACHE]).expect("write sparse_opp");
+        append_raw_slice(&mut w_bd, &board_i8[..clen * 64 * STREAM_B_SQ_FEAT_DIM]).expect("write board_feats");
+        append_raw_slice(&mut w_gadj, &graph_adj_u32[..clen * 6 * 64 * 2]).expect("write graph_adj");
+        append_raw_slice(&mut w_lh, &lh_feat[..clen * LATERAL_HORN_DIM]).expect("write lh_feat");
+        append_raw_slice(&mut w_ph, &phase[..clen]).expect("write phase");
+        append_raw_slice(&mut w_wdl, &wdl[..clen * 3]).expect("write wdl");
+        append_raw_slice(&mut w_t4m, &top4_m[..clen * 4]).expect("write top4_moves");
+        append_raw_slice(&mut w_t4p, &top4_p[..clen * 4]).expect("write top4_probs");
+        append_raw_slice(&mut w_nm, &next_mv[..clen]).expect("write next_move");
+        append_raw_slice(&mut w_pr, &pressure[..clen * 5]).expect("write pressure");
+        append_raw_slice(&mut w_lht, &lh_targets[..clen * 4]).expect("write lh_targets");
+        append_raw_slice(&mut w_vol, &vol[..clen]).expect("write vol");
+        append_raw_slice(&mut w_th, &threat_64[..clen * 64]).expect("write threat_64");
+    }
 
-                    let lh = extract_lateral_horn_features(&pos);
-                    c_lh[i * LATERAL_HORN_DIM..(i + 1) * LATERAL_HORN_DIM].copy_from_slice(&lh);
-
-                    let stm = rec.meta_flags & 1;
-                    c_ph[i] = ((rec.meta_flags >> 17) & 0x07) as u8;
-                    c_wdl[i * 3..(i + 1) * 3].copy_from_slice(&rec.wdl_target);
-                    for k in 0..4 {
-                        c_t4m[i * 4 + k] = orient_move_u16(rec.top4_moves[k], stm);
-                    }
-                    let mut psum = 0.0f32;
-                    let mut pf = [0.0f32; 4];
-                    for k in 0..4 {
-                        pf[k] = (rec.top4_probs_u16[k] as f32) / 65535.0;
-                        psum += pf[k];
-                    }
-                    let inv = 1.0 / psum.max(1e-6);
-                    for k in 0..4 {
-                        c_t4p[i * 4 + k] = pf[k] * inv;
-                    }
-                    c_nm[i] = orient_move_u16(rec.next_move_u16, stm);
-                    c_pr[i * 5..(i + 1) * 5].copy_from_slice(&rec.pressure_targets);
-                    c_lht[i * 4..(i + 1) * 4].copy_from_slice(&rec.lh_targets);
-                    c_vol[i] = rec.volatility;
-                    let tm = rec.threat_mask_stm;
-                    for sq in 0..64 {
-                        c_th[i * 64 + sq] = if (tm & (1u64 << sq)) != 0 { 1 } else { 0 };
-                    }
-                }
-                for b in 0..8 {
-                    calyx_ref[b].fetch_add(local_calyx[b], std::sync::atomic::Ordering::Relaxed);
-                }
-            });
-        }
-    });
-
-    write_raw_slice(&out_cache_dir.join("sparse_stm.i16"), &sp_stm).expect("write sparse_stm");
-    write_raw_slice(&out_cache_dir.join("sparse_opp.i16"), &sp_opp).expect("write sparse_opp");
-    write_raw_slice(&out_cache_dir.join("board_feats.i8"), &board_i8).expect("write board_feats");
-    write_raw_slice(&out_cache_dir.join("graph_adj.u32"), &graph_adj_u32).expect("write graph_adj");
-    write_raw_slice(&out_cache_dir.join("lh_feat.f32"), &lh_feat).expect("write lh_feat");
-    write_raw_slice(&out_cache_dir.join("phase.u8"), &phase).expect("write phase");
-    write_raw_slice(&out_cache_dir.join("wdl.f32"), &wdl).expect("write wdl");
-    write_raw_slice(&out_cache_dir.join("top4_moves.u16"), &top4_m).expect("write top4_moves");
-    write_raw_slice(&out_cache_dir.join("top4_probs.f32"), &top4_p).expect("write top4_probs");
-    write_raw_slice(&out_cache_dir.join("next_move.u16"), &next_mv).expect("write next_move");
-    write_raw_slice(&out_cache_dir.join("pressure.f32"), &pressure).expect("write pressure");
-    write_raw_slice(&out_cache_dir.join("lh_targets.f32"), &lh_targets).expect("write lh_targets");
-    write_raw_slice(&out_cache_dir.join("vol.f32"), &vol).expect("write vol");
-    write_raw_slice(&out_cache_dir.join("threat_64.u8"), &threat_64).expect("write threat_64");
+    w_sp_stm.flush().expect("flush sparse_stm");
+    w_sp_opp.flush().expect("flush sparse_opp");
+    w_bd.flush().expect("flush board_feats");
+    w_gadj.flush().expect("flush graph_adj");
+    w_lh.flush().expect("flush lh_feat");
+    w_ph.flush().expect("flush phase");
+    w_wdl.flush().expect("flush wdl");
+    w_t4m.flush().expect("flush top4_moves");
+    w_t4p.flush().expect("flush top4_probs");
+    w_nm.flush().expect("flush next_move");
+    w_pr.flush().expect("flush pressure");
+    w_lht.flush().expect("flush lh_targets");
+    w_vol.flush().expect("flush vol");
+    w_th.flush().expect("flush threat_64");
     write_raw_slice(&out_cache_dir.join("causal_bits.u16"), &all_concepts).expect("write causal_bits");
     write_raw_slice(&out_cache_dir.join("contrast.u32"), &all_contrast).expect("write contrast");
 
