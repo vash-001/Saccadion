@@ -178,8 +178,8 @@ def build_muon_adamw_optimizer(
 
     # Balanced decoupled weight decay: prevents memorization while letting HalfKA + 2L Giant Fiber
     # learn crisp <50 cp positional patterns without over-shrinking sparse embeddings!
-    adamw_tx = optax.adamw(learning_rate=sched_adamw, weight_decay=1.2e-2)
-    sparse_ft_tx = optax.adamw(learning_rate=sched_adamw, weight_decay=1.4e-2)
+    adamw_tx = optax.adamw(learning_rate=sched_adamw, weight_decay=1.4e-2)
+    sparse_ft_tx = optax.adamw(learning_rate=sched_adamw, weight_decay=2.4e-2)
     sez_tx = optax.adamw(learning_rate=sched_sez, weight_decay=2.0e-4)
     tx = optax.chain(
         optax.clip_by_global_norm(1.0),
@@ -630,7 +630,7 @@ def train_saccadion_smart(
     total_steps = steps_per_epoch * epochs
     dev_label = f"{n_dev}x {jax.devices()[0].platform.upper()}"
 
-    print(f"=== SACCADION-10 LEAN-APEX (PCGrad + Persistent dFB + 2L-NNUE-GF + RetroGraph) TPU TRAINER ===")
+    print(f"=== SACCADION-11 CALYX-MoE + LC4-GIANT-FIBER + STAGED-GNG (PCGrad + dFB) TPU TRAINER ===")
     print(f"Devices      : {dev_label} (pmap={use_pmap})")
     print(f"Model Tier   : tier_id={cfg.tier_id} (acc_dim={cfg.acc_dim}, D={cfg.stream_b_dim}, CX={cfg.cx_dim}, T_max={cfg.cx_max_ticks})")
     print(f"Dataset      : train={len(train_ds):,} pos | val={len(val_ds):,} pos | traj={len(traj_ds)//12:,} windows")
@@ -725,7 +725,8 @@ def train_saccadion_smart(
                 cur_p, cfg, claws_idx,
                 batch_f["sparse_stm"], batch_f["sparse_opp"],
                 batch_f["lh_feat"], batch_f["phase_bucket"],
-                qat=qat, dropout_key=k1, kc_drop_rate=0.10, sparse_drop_rate=0.04, gf_drop_rate=0.05,
+                qat=qat, dropout_key=k1, kc_drop_rate=0.12, sparse_drop_rate=0.12, gf_drop_rate=0.12,
+                board_feats=batch_f["board_feats"],
             )
             out_b = forward_stream_b(
                 cur_p, cfg, batch_f["board_feats"], out_a["mbon_summary"],
@@ -798,6 +799,7 @@ def train_saccadion_smart(
                 p, cfg, claws_idx,
                 batch_f["sparse_stm"], batch_f["sparse_opp"],
                 batch_f["lh_feat"], batch_f["phase_bucket"], qat=qat,
+                board_feats=batch_f["board_feats"],
             )
             out_b = forward_stream_b(
                 p, cfg, batch_f["board_feats"], out_a["mbon_summary"],
@@ -809,6 +811,7 @@ def train_saccadion_smart(
                 batch_f["sparse_stm"], batch_f["sparse_opp"],
                 batch_f["lh_feat"], batch_f["phase_bucket"],
                 cent_mask=out_b["cent_kc_mask"], qat=qat,
+                board_feats=batch_f["board_feats"],
             )
             _, m = compute_multitask_loss(
                 out_a_s, out_b, batch_f, apl_target_active=apl_target, apl_weight=apl_w, params=p, out_a_unmasked=out_a
@@ -856,6 +859,7 @@ def train_saccadion_smart(
                 cur_p, cfg, claws_idx,
                 tbatch["sparse_stm"][:, 0], tbatch["sparse_opp"][:, 0],
                 tbatch["lh_feat"][:, 0], tbatch["phase_bucket"][:, 0], qat=False,
+                board_feats=tbatch["board_feats"][:, 0],
             )
             gadj_t = tbatch.get("graph_adj")
             out_b0 = forward_stream_b(
@@ -867,6 +871,7 @@ def train_saccadion_smart(
                 cur_p, cfg, claws_idx,
                 tbatch["sparse_stm"][:, 2], tbatch["sparse_opp"][:, 2],
                 tbatch["lh_feat"][:, 2], tbatch["phase_bucket"][:, 2], qat=False,
+                board_feats=tbatch["board_feats"][:, 2],
             )
             out_b2 = forward_stream_b(
                 cur_p, cfg, tbatch["board_feats"][:, 2], out_a2["mbon_summary"],
@@ -877,6 +882,7 @@ def train_saccadion_smart(
                 cur_p, cfg, claws_idx,
                 tbatch["sparse_stm"][:, 4], tbatch["sparse_opp"][:, 4],
                 tbatch["lh_feat"][:, 4], tbatch["phase_bucket"][:, 4], qat=False,
+                board_feats=tbatch["board_feats"][:, 4],
             )
             out_b4 = forward_stream_b(
                 cur_p, cfg, tbatch["board_feats"][:, 4], out_a4["mbon_summary"],

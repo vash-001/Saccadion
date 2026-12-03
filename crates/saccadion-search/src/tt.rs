@@ -5,10 +5,11 @@
 
 use saccadion_chess::types::Move;
 use saccadion_nn::stream_b::{PolicyMoveScore, StreamBOutput};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 pub const MATE_SCORE: i32 = 30_000;
 pub const MATE_THRESHOLD: i32 = 29_000;
+pub const TT_NO_EVAL: i16 = i16::MIN;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -24,8 +25,10 @@ pub struct TtEntry {
     pub key: u64,
     pub best_move: Move,
     pub score: i16,
+    pub static_eval: i16,
     pub depth: i8,
     pub bound: Bound,
+    pub age: u8,
 }
 
 impl Default for TtEntry {
@@ -34,8 +37,10 @@ impl Default for TtEntry {
             key: 0,
             best_move: Move::NULL,
             score: 0,
+            static_eval: TT_NO_EVAL,
             depth: -1,
             bound: Bound::None,
+            age: 0,
         }
     }
 }
@@ -45,12 +50,21 @@ struct AtomicTtSlot {
     data: AtomicU64,
 }
 
+/// 64-bit Synaptic TT Slot Packing (zero extra RAM!):
+/// - bits  0..15: best_move (u16)
+/// - bits 16..31: search score (i16)
+/// - bits 32..39: depth (i8)
+/// - bits 40..41: bound (2 bits)
+/// - bits 42..47: synaptic age / generation (6 bits)
+/// - bits 48..63: cached raw static_eval (i16, TT_NO_EVAL = none)
 #[inline(always)]
-fn pack_tt_data(best_move: Move, score: i16, depth: i8, bound: Bound) -> u64 {
+fn pack_tt_data(best_move: Move, score: i16, depth: i8, bound: Bound, age: u8, static_eval: i16) -> u64 {
     (best_move.0 as u64)
         | (((score as u16) as u64) << 16)
         | (((depth as u8) as u64) << 32)
         | (((bound as u8) as u64) << 40)
+        | ((((age & 0x3F) as u64)) << 42)
+        | (((static_eval as u16) as u64) << 48)
 }
 
 #[inline(always)]
@@ -64,18 +78,23 @@ fn unpack_tt_data(key: u64, data: u64) -> Option<TtEntry> {
     let best_move = Move((data & 0xFFFF) as u16);
     let score = ((data >> 16) & 0xFFFF) as u16 as i16;
     let depth = ((data >> 32) & 0xFF) as u8 as i8;
+    let age = ((data >> 42) & 0x3F) as u8;
+    let static_eval = ((data >> 48) & 0xFFFF) as u16 as i16;
     Some(TtEntry {
         key,
         best_move,
         score,
+        static_eval,
         depth,
         bound,
+        age,
     })
 }
 
 pub struct TranspositionTable {
     entries: Vec<AtomicTtSlot>,
     mask: usize,
+    generation: AtomicU8,
 }
 
 impl TranspositionTable {
@@ -94,14 +113,22 @@ impl TranspositionTable {
         Self {
             entries,
             mask: len - 1,
+            generation: AtomicU8::new(0),
         }
     }
 
     pub fn clear(&self) {
+        self.generation.store(0, Ordering::Relaxed);
         for slot in &self.entries {
             slot.key_xor.store(0, Ordering::Relaxed);
             slot.data.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// Advances the 6-bit synaptic age counter at the start of each new search turn.
+    #[inline(always)]
+    pub fn new_search(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline(always)]
@@ -116,16 +143,36 @@ impl TranspositionTable {
     }
 
     #[inline(always)]
-    pub fn store(&self, key: u64, best_move: Move, score: i32, depth: i32, bound: Bound, ply: i32) {
+    pub fn store(
+        &self,
+        key: u64,
+        best_move: Move,
+        score: i32,
+        static_eval: i32,
+        depth: i32,
+        bound: Bound,
+        ply: i32,
+    ) {
         let idx = (key as usize) & self.mask;
         let slot = &self.entries[idx];
         let old_data = slot.data.load(Ordering::Relaxed);
         let old_key = slot.key_xor.load(Ordering::Relaxed) ^ old_data;
         let old_depth = ((old_data >> 32) & 0xFF) as u8 as i8;
+        let old_age = ((old_data >> 42) & 0x3F) as u8;
+        let cur_age = self.generation.load(Ordering::Relaxed) & 0x3F;
         let same_key = old_key == key && ((old_data >> 40) & 0x3) != 0;
 
-        if !same_key || (depth as i8) >= old_depth || bound == Bound::Exact {
-            let tt_score = score_to_tt(score, ply).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        if !same_key || old_age != cur_age || (depth as i8) >= old_depth || bound == Bound::Exact {
+            let tt_score = score_to_tt(score, ply).clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
+            let tt_eval = if static_eval == TT_NO_EVAL as i32 {
+                if same_key {
+                    ((old_data >> 48) & 0xFFFF) as u16 as i16
+                } else {
+                    TT_NO_EVAL
+                }
+            } else {
+                static_eval.clamp(-30_000, 30_000) as i16
+            };
             let mv_to_store = if !best_move.is_null() {
                 best_move
             } else if same_key {
@@ -133,7 +180,7 @@ impl TranspositionTable {
             } else {
                 Move::NULL
             };
-            let new_data = pack_tt_data(mv_to_store, tt_score, depth as i8, bound);
+            let new_data = pack_tt_data(mv_to_store, tt_score, depth as i8, bound, cur_age, tt_eval);
             slot.data.store(new_data, Ordering::Relaxed);
             slot.key_xor.store(key ^ new_data, Ordering::Relaxed);
         }

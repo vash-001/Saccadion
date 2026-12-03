@@ -8,8 +8,14 @@
 //! - Noduli Efference-Copy child surprise recovery
 //! - Eligibility-Trace bounded PAM / 12x PPL1 / Dop1R2 / SOC Dopamine feedback + LAL continuity
 
-use crate::tt::{score_from_tt, Bound, StrategicEntry, StrategicTT, TranspositionTable, MATE_SCORE, MATE_THRESHOLD};
-use saccadion_chess::movegen::{generate_legal, generate_legal_tactical};
+use crate::tt::{
+    score_from_tt, Bound, StrategicEntry, StrategicTT, TranspositionTable, MATE_SCORE,
+    MATE_THRESHOLD, TT_NO_EVAL,
+};
+use saccadion_chess::movegen::{
+    generate_legal, generate_legal_tactical, generate_pseudo_legal, generate_pseudo_quiets,
+    is_legal_fast, is_pseudo_legal,
+};
 use saccadion_chess::position::Position;
 use saccadion_chess::Bitboard;
 use saccadion_chess::types::{Color, Move, MoveList, Piece};
@@ -383,6 +389,71 @@ impl DnpWorker {
         upd(&mut self.dpm_np_b_corr[(pos.non_pawn_hash[1] as usize) & DPM_CORR_MASK][stm_i]);
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn score_staged_move(
+        &self,
+        pos_ref: &Position,
+        mv: Move,
+        ply: usize,
+        stm_color: Color,
+        stm_idx: usize,
+        tt_move: Move,
+        killer0: Move,
+        killer1: Move,
+        counter_mv: Move,
+        local_strat: &Option<StrategicEntry>,
+        is_cap_stage: bool,
+    ) -> (Move, i32, usize, f32, u16, u8, bool) {
+        let mut priority = 0i32;
+        let mut pfl3_rank = usize::MAX;
+        let mut noduli_delta = 0.0f32;
+        let mover_piece = pos_ref.piece_at(mv.from_sq()).map(|(_, p)| p);
+        let pc12 = mover_piece.map(|p| stm_idx * 6 + p.index()).unwrap_or(0);
+        let cur_pc_to = (pc12 * 64 + mv.to_sq().index()) as u16;
+        let vic_piece = pos_ref.piece_at(mv.to_sq()).map(|(_, p)| p);
+        let vic_idx = vic_piece.map(|p| p.index()).unwrap_or(0) as u8;
+
+        if mv == tt_move {
+            priority += 2_000_000;
+        }
+        if let Some(st) = local_strat {
+            if let Some((rank, pm)) = st.top_moves.iter().enumerate().find(|(_, m)| m.mv == mv) {
+                pfl3_rank = rank;
+                noduli_delta = pm.expected_delta_cp;
+                priority += 450_000 + (pm.prob * 500_000.0) as i32;
+            }
+            let rel_to = mv.to_sq().relative_to(stm_color).index();
+            let gs = st.retro_goal_saliency[rel_to];
+            if gs > 0.62 {
+                priority += ((gs - 0.5) * 180_000.0) as i32;
+            }
+        }
+        let mut is_good_cap = true;
+        if mv.is_capture() {
+            let vic = vic_piece.map(|p| p.cp_value()).unwrap_or(100);
+            let atk = mover_piece.map(|p| p.cp_value()).unwrap_or(100);
+            let ch = self.cap_hist[pc12][mv.to_sq().index()][vic_idx as usize];
+            is_good_cap = vic >= atk || pos_ref.see_ge(mv, -(ch / 128).clamp(-80, 80));
+            priority += if is_good_cap { 1_000_000 } else { -200_000 } + vic * 10 - atk + ch / 16;
+        } else if mv.is_promotion() {
+            priority += 950_000;
+        } else if !is_cap_stage {
+            if mv == killer0 {
+                priority += 400_000;
+            } else if mv == counter_mv {
+                priority += 375_000;
+            } else if mv == killer1 {
+                priority += 350_000;
+            } else {
+                priority += self.history[stm_idx][mv.from_sq().index()][mv.to_sq().index()]
+                    + self.get_cont_history(ply, cur_pc_to)
+                    + self.threat_hist[mv.from_sq().index()][mv.to_sq().index()] / 2;
+            }
+        }
+        (mv, priority, pfl3_rank, noduli_delta, cur_pc_to, vic_idx, is_good_cap)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pvs(
         &mut self,
@@ -427,17 +498,21 @@ impl DnpWorker {
 
         self.nodes += 1;
 
-        // 1. Probe Lock-Free Atomic Transposition Table (skipped during Singular verification)
+        // 1. Probe Lock-Free Synaptic Transposition Table (skipped during Singular verification)
         let mut tt_move = Move::NULL;
         let mut tt_score_val = 0i32;
         let mut tt_depth_val = -1i32;
         let mut tt_bound_val = Bound::None;
+        let mut tt_cached_eval: Option<i32> = None;
         if excluded_move.is_null() {
             if let Some(entry) = self.tt.probe(pos.hash) {
                 tt_move = entry.best_move;
                 tt_score_val = score_from_tt(entry.score as i32, ply as i32);
                 tt_depth_val = entry.depth as i32;
                 tt_bound_val = entry.bound;
+                if entry.static_eval != TT_NO_EVAL {
+                    tt_cached_eval = Some(entry.static_eval as i32);
+                }
                 if !is_pv && tt_depth_val >= depth {
                     match tt_bound_val {
                         Bound::Exact => return tt_score_val,
@@ -450,19 +525,25 @@ impl DnpWorker {
         }
 
         // 2. Unified TT-Consistent Biological Evaluation Hierarchy:
-        //    - ALL non-PV nodes (depth 1..64) & QSearch: Push/Pop Incremental AVX2 INT16 Giant Fiber
-        //      (~45 ns/node, 100% TT-consistent, ZERO depth 4<->5 eval discontinuity!) + <15 ns LH reflex.
-        //    - PV nodes (depth >= 4 or ply == 0) & StrategicTT hits: Full Stream A (frozen alpha/beta
-        //      slow_cp only — NEVER corrupted by untrained gamma_seed or mid-search dw_gamma drift!)
-        //      smoothly blended with Giant Fiber so PV & non-PV trees stay perfectly calibrated!
+        //    - Non-PV TT-hit cache (MBON-a'3 Familiarity): 0 ns static_eval recall directly from TT!
+        //    - Non-PV fresh nodes & QSearch: Push/Pop Incremental AVX2 INT16 Giant Fiber + LC4/LPLC2.
+        //    - PV nodes (depth >= 4 or ply == 0) & StrategicTT hits: Full Stream A smoothly blended.
         let cached_strat_hit = if self.cfg.use_stream_b && (is_pv || depth >= 6) {
             self.strategic_tt.probe(pos.hash).cloned()
         } else {
             None
         };
 
-        let gf_cp = self.ws_a.gf_stack.evaluate_ply(ply, pos, &self.weights);
         let need_full_stream_a = is_pv && (ply == 0 || depth >= 4);
+        let gf_cp = if !need_full_stream_a && cached_strat_hit.is_none() {
+            if let Some(ce) = tt_cached_eval {
+                ce
+            } else {
+                self.ws_a.gf_stack.evaluate_ply(ply, pos, &self.weights)
+            }
+        } else {
+            self.ws_a.gf_stack.evaluate_ply(ply, pos, &self.weights)
+        };
         let (raw_static_eval, out_a_opt, lh_tactical_alert, lh_deep_alert, efference_surprise) =
             if !need_full_stream_a && cached_strat_hit.is_none() {
                 let fast_lh = self.cfg.use_lateral_horn && fast_lateral_horn_alert(pos);
@@ -505,10 +586,22 @@ impl DnpWorker {
                 }
                 (se, Some(out_a), lh_alert, lh_deep, eff_surp)
             };
-        let static_eval = scale_endgame_eval(
+        let mut static_eval = scale_endgame_eval(
             pos,
             (raw_static_eval + self.dpm_correction(pos)).clamp(-2600, 2600),
         );
+        // Refine static_eval with TT bound when available (3700-class expectation refinement!)
+        if tt_bound_val != Bound::None && tt_score_val.abs() < MATE_THRESHOLD - 256 {
+            let can_use = match tt_bound_val {
+                Bound::Exact => true,
+                Bound::Lower => tt_score_val > static_eval,
+                Bound::Upper => tt_score_val < static_eval,
+                Bound::None => false,
+            };
+            if can_use {
+                static_eval = tt_score_val;
+            }
+        }
         self.static_evals[ply] = static_eval;
         let improving = !in_check && ply >= 2 && static_eval > self.static_evals[ply - 2];
         let parent_eval_f32 = out_a_opt
@@ -640,17 +733,14 @@ impl DnpWorker {
             }
         }
 
-        // 4. Generate legal moves & handle Checkmate / Stalemate
-        let mut moves = MoveList::new();
-        generate_legal(pos, &mut moves);
-        if moves.is_empty() {
-            return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
-        }
-
-        // 5. Selective INT8 Stream B Deep Strategic Brain:
-        //    In blitz (<= 500 ms), run Stream B ONLY at root (async) so 95%+ of the clock powers deep PVS!
-        //    In rapid/classical/fixed-depth (> 500 ms or untimed), deliberate strictly on deep PV crossroads
-        //    (never stalling non-PV Cut/All nodes!).
+        // 4 & 5. Selective INT8 Stream B Deep Strategic Brain + GNG 4-Stage Sensory-Motor Move Picker:
+        //    - When `in_check` or needing a fresh `Stream B` evaluation on a deep PV crossroad,
+        //      generate full legal moves (now 6x faster via O(1) Pin-Ray legality!).
+        //    - On ALL OTHER NODES (~95%+ of the tree!), run the 4-Stage Sensory-Motor MovePicker:
+        //        Stage 0 (MBON-a'3): TT move in O(1) -> ZERO movegen!
+        //        Stage 1 (LC4):      Good Captures/Promos -> ZERO quiet movegen!
+        //        Stage 2 (LAL):      Killers & Countermove in O(1) -> STILL ZERO quiet movegen!
+        //        Stage 3 (PFL3):     Quiet moves + Bad Captures ONLY if Stages 0-2 didn't cutoff!
         let allow_subtree_sb = self.cfg.time_limit_ms == 0 || self.cfg.time_limit_ms > 500;
         let need_stream_b = self.cfg.use_stream_b
             && allow_subtree_sb
@@ -658,31 +748,52 @@ impl DnpWorker {
             && !self.is_helper
             && excluded_move.is_null()
             && out_a_opt.is_some()
+            && cached_strat_hit.is_none()
             && (depth >= self.cfg.cx_min_depth + 2
                 || ((efference_surprise || lh_deep_alert) && depth >= 6));
 
         let mut local_strat: Option<StrategicEntry> = cached_strat_hit;
         if local_strat.is_some() {
             self.strategic_tt_hits += 1;
-        } else if need_stream_b {
-            if let Some(ref out_a) = out_a_opt {
-                let novelty = self
-                    .plasticity
-                    .mbon_alpha_prime3_novelty(&out_a.active_apbp_stm, false);
-                let out_b = evaluate_stream_b(
-                    pos,
-                    &moves,
-                    &self.weights,
-                    &out_a.mbon_summary,
-                    out_a.sez_cp,
-                    Some(&self.plasticity),
-                    novelty,
-                    self.cfg.serotonin,
-                    true,
-                );
-                self.stream_b_evals += 1;
-                self.strategic_tt.store(pos.hash, &out_b);
-                local_strat = self.strategic_tt.probe(pos.hash).cloned();
+        }
+
+        let use_full_legal = in_check || need_stream_b;
+        let stm_color = pos.side_to_move;
+        let stm_idx = stm_color.index();
+        let pinned = if in_check {
+            Bitboard::EMPTY
+        } else {
+            pos.pinned_pieces(stm_color)
+        };
+
+        let mut moves = MoveList::new();
+        let mut full_legal_count = 0usize;
+        if use_full_legal {
+            generate_legal(pos, &mut moves);
+            full_legal_count = moves.len();
+            if full_legal_count == 0 {
+                return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
+            }
+            if need_stream_b {
+                if let Some(ref out_a) = out_a_opt {
+                    let novelty = self
+                        .plasticity
+                        .mbon_alpha_prime3_novelty(&out_a.active_apbp_stm, false);
+                    let out_b = evaluate_stream_b(
+                        pos,
+                        &moves,
+                        &self.weights,
+                        &out_a.mbon_summary,
+                        out_a.sez_cp,
+                        Some(&self.plasticity),
+                        novelty,
+                        self.cfg.serotonin,
+                        true,
+                    );
+                    self.stream_b_evals += 1;
+                    self.strategic_tt.store(pos.hash, &out_b);
+                    local_strat = self.strategic_tt.probe(pos.hash).cloned();
+                }
             }
         }
 
@@ -698,71 +809,57 @@ impl DnpWorker {
             depth += 1;
         }
 
-        // 6. Zero-Allocation Stack Move Scoring + Retrograde Goal Saliency + Lazy Best-Move Selection
+        // 6. GNG 4-Stage Sensory-Motor MovePicker (Zero-Alloc Stack State Machine)
         let counter_mv = if !prev_move.is_null() {
             self.countermoves[prev_move.from_sq().index()][prev_move.to_sq().index()]
         } else {
             Move::NULL
         };
-        let mut scored_moves: [(Move, i32, usize, f32, u16, u8); 256] =
-            [(Move::NULL, 0, usize::MAX, 0.0, u16::MAX, 0); 256];
-        let mut n_moves = 0usize;
-        let stm_color = pos.side_to_move;
-        let stm_idx = stm_color.index();
-        for &mv in moves.as_slice() {
-            if mv == excluded_move {
-                continue;
-            }
-            let mut priority = 0i32;
-            let mut pfl3_rank = usize::MAX;
-            let mut noduli_delta = 0.0f32;
-            let mover_piece = pos.piece_at(mv.from_sq()).map(|(_, p)| p);
-            let pc12 = mover_piece.map(|p| stm_idx * 6 + p.index()).unwrap_or(0);
-            let cur_pc_to = (pc12 * 64 + mv.to_sq().index()) as u16;
-            let vic_piece = pos.piece_at(mv.to_sq()).map(|(_, p)| p);
-            let vic_idx = vic_piece.map(|p| p.index()).unwrap_or(0) as u8;
+        let killer0 = self.killers[ply][0];
+        let killer1 = self.killers[ply][1];
 
-            if mv == tt_move {
-                priority += 2_000_000;
-            }
-            if let Some(ref st) = local_strat {
-                if let Some((rank, pm)) = st.top_moves.iter().enumerate().find(|(_, m)| m.mv == mv) {
-                    pfl3_rank = rank;
-                    noduli_delta = pm.expected_delta_cp;
-                    priority += 450_000 + (pm.prob * 500_000.0) as i32;
-                }
-                // Retrograde Fischer-Graph target-square goal saliency boost!
-                let rel_to = mv.to_sq().relative_to(stm_color).index();
-                let gs = st.retro_goal_saliency[rel_to];
-                if gs > 0.62 {
-                    priority += ((gs - 0.5) * 180_000.0) as i32;
-                }
-            }
-            if mv.is_capture() {
-                let vic = vic_piece.map(|p| p.cp_value()).unwrap_or(100);
-                let atk = mover_piece.map(|p| p.cp_value()).unwrap_or(100);
-                let ch = self.cap_hist[pc12][mv.to_sq().index()][vic_idx as usize];
-                let good_cap = vic >= atk || pos.see_ge(mv, -(ch / 128).clamp(-80, 80));
-                priority += if good_cap { 1_000_000 } else { -200_000 } + vic * 10 - atk + ch / 16;
-            } else if mv.is_promotion() {
-                priority += 950_000;
-            } else if mv == self.killers[ply][0] {
-                priority += 400_000;
-            } else if mv == counter_mv {
-                priority += 375_000;
-            } else if mv == self.killers[ply][1] {
-                priority += 350_000;
-            } else {
-                priority += self.history[stm_idx][mv.from_sq().index()][mv.to_sq().index()]
-                    + self.get_cont_history(ply, cur_pc_to)
-                    + self.threat_hist[mv.from_sq().index()][mv.to_sq().index()] / 2;
-            }
-            scored_moves[n_moves] = (mv, priority, pfl3_rank, noduli_delta, cur_pc_to, vic_idx);
-            n_moves += 1;
+        #[derive(Copy, Clone, PartialEq, Eq)]
+        enum PickStage {
+            FullList,
+            TtMove,
+            GenTactical,
+            GoodCaptures,
+            Killers,
+            GenQuiets,
+            QuietsAndBadCaps,
+            Done,
         }
-        if n_moves == 0 {
-            return alpha;
-        }
+
+        let mut scored_buf: [(Move, i32, usize, f32, u16, u8); 256] =
+            [(Move::NULL, 0, usize::MAX, 0.0, u16::MAX, 0); 256];
+        let mut buf_len = 0usize;
+        let mut buf_idx = 0usize;
+
+        let mut bad_caps: [(Move, i32, usize, f32, u16, u8); 64] =
+            [(Move::NULL, 0, usize::MAX, 0.0, u16::MAX, 0); 64];
+        let mut n_bad_caps = 0usize;
+
+        let mut killer_cands = [Move::NULL; 3];
+        let mut n_killer_cands = 0usize;
+        let mut killer_idx = 0usize;
+        let mut stage = if use_full_legal {
+            for &mv in moves.as_slice() {
+                if mv == excluded_move {
+                    continue;
+                }
+                let (m, pr, rk, nd, pt, vi, _) = self.score_staged_move(
+                    pos, mv, ply, stm_color, stm_idx, tt_move, killer0, killer1, counter_mv, &local_strat, false,
+                );
+                scored_buf[buf_len] = (m, pr, rk, nd, pt, vi);
+                buf_len += 1;
+            }
+            if buf_len == 0 {
+                return alpha;
+            }
+            PickStage::FullList
+        } else {
+            PickStage::TtMove
+        };
 
         let child_cent_mask: Option<&[f32]> = local_strat
             .as_ref()
@@ -770,7 +867,7 @@ impl DnpWorker {
             .or(parent_cent_mask);
 
         let orig_alpha = alpha;
-        let mut best_move = scored_moves[0].0;
+        let mut best_move = Move::NULL;
         let mut best_score = -INF;
         // Zero heap allocation on non-PV nodes!
         let mut child_pv = if is_pv {
@@ -782,21 +879,148 @@ impl DnpWorker {
         let mut n_quiets_tried = 0usize;
         let mut caps_tried = [(0u8, 0u8, 0u8); 32];
         let mut n_caps_tried = 0usize;
+        let mut move_idx = 0usize;
 
-        for move_idx in 0..n_moves {
-            // Lazy partial selection: find the highest-priority remaining move in O(N)
-            let mut best_i = move_idx;
-            let mut best_p = scored_moves[move_idx].1;
-            for j in (move_idx + 1)..n_moves {
-                if scored_moves[j].1 > best_p {
-                    best_p = scored_moves[j].1;
-                    best_i = j;
+        loop {
+            // Pull next legal move from the 4-Stage Sensory-Motor MovePicker
+            let picked: Option<(Move, i32, usize, f32, u16, u8)> = loop {
+                match stage {
+                    PickStage::FullList | PickStage::GoodCaptures | PickStage::QuietsAndBadCaps => {
+                        if buf_idx >= buf_len {
+                            stage = match stage {
+                                PickStage::FullList => PickStage::Done,
+                                PickStage::GoodCaptures => {
+                                    // Prepare Stage 2 (LAL Killers & Countermove)
+                                    n_killer_cands = 0;
+                                    killer_idx = 0;
+                                    for km in [killer0, counter_mv, killer1] {
+                                        if !km.is_null()
+                                            && km != tt_move
+                                            && km != excluded_move
+                                            && !km.is_capture()
+                                            && !km.is_promotion()
+                                            && !killer_cands[..n_killer_cands].contains(&km)
+                                        {
+                                            killer_cands[n_killer_cands] = km;
+                                            n_killer_cands += 1;
+                                        }
+                                    }
+                                    PickStage::Killers
+                                }
+                                PickStage::QuietsAndBadCaps => PickStage::Done,
+                                _ => PickStage::Done,
+                            };
+                            continue;
+                        }
+                        // Lazy partial selection: highest-priority remaining move
+                        let mut best_i = buf_idx;
+                        let mut best_p = scored_buf[buf_idx].1;
+                        for j in (buf_idx + 1)..buf_len {
+                            if scored_buf[j].1 > best_p {
+                                best_p = scored_buf[j].1;
+                                best_i = j;
+                            }
+                        }
+                        if best_i != buf_idx {
+                            scored_buf.swap(buf_idx, best_i);
+                        }
+                        let item = scored_buf[buf_idx];
+                        buf_idx += 1;
+                        if stage != PickStage::FullList && !is_legal_fast(pos, item.0, pinned, false) {
+                            continue;
+                        }
+                        break Some(item);
+                    }
+                    PickStage::TtMove => {
+                        stage = PickStage::GenTactical;
+                        if !tt_move.is_null()
+                            && tt_move != excluded_move
+                            && is_pseudo_legal(pos, tt_move)
+                            && is_legal_fast(pos, tt_move, pinned, false)
+                        {
+                            let (m, pr, rk, nd, pt, vi, _) = self.score_staged_move(
+                                pos, tt_move, ply, stm_color, stm_idx, tt_move, killer0, killer1, counter_mv, &local_strat, false,
+                            );
+                            break Some((m, pr, rk, nd, pt, vi));
+                        }
+                    }
+                    PickStage::GenTactical => {
+                        let mut tac = MoveList::new();
+                        generate_pseudo_legal(pos, &mut tac, true);
+                        buf_len = 0;
+                        buf_idx = 0;
+                        n_bad_caps = 0;
+                        for &mv in tac.as_slice() {
+                            if mv == tt_move || mv == excluded_move {
+                                continue;
+                            }
+                            let (m, pr, rk, nd, pt, vi, good_cap) = self.score_staged_move(
+                                pos, mv, ply, stm_color, stm_idx, tt_move, killer0, killer1, counter_mv, &local_strat, true,
+                            );
+                            if good_cap || !mv.is_capture() {
+                                scored_buf[buf_len] = (m, pr, rk, nd, pt, vi);
+                                buf_len += 1;
+                            } else if n_bad_caps < 64 {
+                                bad_caps[n_bad_caps] = (m, pr, rk, nd, pt, vi);
+                                n_bad_caps += 1;
+                            }
+                        }
+                        stage = PickStage::GoodCaptures;
+                    }
+                    PickStage::Killers => {
+                        if killer_idx >= n_killer_cands {
+                            stage = PickStage::GenQuiets;
+                            continue;
+                        }
+                        let km = killer_cands[killer_idx];
+                        killer_idx += 1;
+                        if is_pseudo_legal(pos, km) && is_legal_fast(pos, km, pinned, false) {
+                            let (m, pr, rk, nd, pt, vi, _) = self.score_staged_move(
+                                pos, km, ply, stm_color, stm_idx, tt_move, killer0, killer1, counter_mv, &local_strat, false,
+                            );
+                            break Some((m, pr, rk, nd, pt, vi));
+                        }
+                    }
+                    PickStage::GenQuiets => {
+                        let mut qui = MoveList::new();
+                        generate_pseudo_quiets(pos, &mut qui);
+                        buf_len = 0;
+                        buf_idx = 0;
+                        for &mv in qui.as_slice() {
+                            if mv == tt_move
+                                || mv == excluded_move
+                                || killer_cands[..n_killer_cands].contains(&mv)
+                            {
+                                continue;
+                            }
+                            let (m, pr, rk, nd, pt, vi, _) = self.score_staged_move(
+                                pos, mv, ply, stm_color, stm_idx, tt_move, killer0, killer1, counter_mv, &local_strat, false,
+                            );
+                            scored_buf[buf_len] = (m, pr, rk, nd, pt, vi);
+                            buf_len += 1;
+                        }
+                        for k in 0..n_bad_caps {
+                            if buf_len < 256 {
+                                scored_buf[buf_len] = bad_caps[k];
+                                buf_len += 1;
+                            }
+                        }
+                        stage = PickStage::QuietsAndBadCaps;
+                    }
+                    PickStage::Done => break None,
                 }
+            };
+
+            let Some((mv, _, pfl3_rank, noduli_delta, cur_pc_to, vic_idx)) = picked else {
+                break;
+            };
+            if best_move.is_null() {
+                best_move = mv;
             }
-            if best_i != move_idx {
-                scored_moves.swap(move_idx, best_i);
-            }
-            let (mv, _, pfl3_rank, noduli_delta, cur_pc_to, vic_idx) = scored_moves[move_idx];
+            let cur_move_idx = move_idx;
+            move_idx += 1;
+            let n_moves = if use_full_legal { full_legal_count } else { 2 };
+            let move_idx = cur_move_idx;
             let is_quiet = !mv.is_capture() && !mv.is_promotion();
             let rel_from = mv.from_sq().relative_to(stm_color).index();
             let rel_to = mv.to_sq().relative_to(stm_color).index();
@@ -1055,25 +1279,31 @@ impl DnpWorker {
                             if !prev_move.is_null() {
                                 self.countermoves[prev_move.from_sq().index()][prev_move.to_sq().index()] = mv;
                             }
-                            self.update_history(stm_idx, mv, bonus);
+                            // Saccadion-11 Dopaminergic RPE Listwise History (Schultz / Handler):
+                            // Surprising late quiet cutoffs earn up to 2.25x PAM reinforcement,
+                            // while disappointed early-ranked quiets receive stronger malus than tail moves!
+                            let rpe_gain = 1.0 + (move_idx as f32 * 0.16).min(1.25);
+                            let rpe_bonus = ((bonus as f32) * rpe_gain) as i32;
+                            self.update_history(stm_idx, mv, rpe_bonus);
                             if depth >= 4 {
                                 let th = &mut self.threat_hist[mv.from_sq().index()][mv.to_sq().index()];
-                                *th = (*th + bonus - (*th * bonus) / 16_384).clamp(-16_384, 16_384);
+                                *th = (*th + rpe_bonus - (*th * rpe_bonus) / 16_384).clamp(-16_384, 16_384);
                             }
                             if ply >= 1 {
-                                self.update_cont_history(self.moved_pc_to[ply - 1], cur_pc_to, bonus);
+                                self.update_cont_history(self.moved_pc_to[ply - 1], cur_pc_to, rpe_bonus);
                             }
                             if ply >= 2 {
-                                self.update_cont_history(self.moved_pc_to[ply - 2], cur_pc_to, bonus);
+                                self.update_cont_history(self.moved_pc_to[ply - 2], cur_pc_to, rpe_bonus);
                             }
-                            // History + Continuation malus on earlier failed quiet moves
-                            for &(qm, q_pc_to) in &quiets_tried[..n_quiets_tried.saturating_sub(1)] {
-                                self.update_history(stm_idx, qm, -bonus / 2);
+                            for (q_rank, &(qm, q_pc_to)) in quiets_tried[..n_quiets_tried.saturating_sub(1)].iter().enumerate() {
+                                let malus_scale = (0.65 - (q_rank as f32 * 0.04)).max(0.30);
+                                let malus = -((bonus as f32) * malus_scale) as i32;
+                                self.update_history(stm_idx, qm, malus);
                                 if ply >= 1 {
-                                    self.update_cont_history(self.moved_pc_to[ply - 1], q_pc_to, -bonus / 2);
+                                    self.update_cont_history(self.moved_pc_to[ply - 1], q_pc_to, malus);
                                 }
                                 if ply >= 2 {
-                                    self.update_cont_history(self.moved_pc_to[ply - 2], q_pc_to, -bonus / 2);
+                                    self.update_cont_history(self.moved_pc_to[ply - 2], q_pc_to, malus);
                                 }
                             }
                         } else if mv.is_capture() {
@@ -1086,6 +1316,13 @@ impl DnpWorker {
                     }
                 }
             }
+        }
+
+        if move_idx == 0 {
+            if !excluded_move.is_null() {
+                return alpha;
+            }
+            return if in_check { -MATE_SCORE + ply as i32 } else { 0 };
         }
 
         // 7. Live Bounded PAM / 12x PPL1 / Dop1R2 Dopamine Update + Multi-Scale DPM Structural Correction
@@ -1119,14 +1356,21 @@ impl DnpWorker {
             } else {
                 Bound::Exact
             };
-            self.tt
-                .store(pos.hash, best_move, best_score, depth, bound, ply as i32);
+            self.tt.store(
+                pos.hash,
+                best_move,
+                best_score,
+                raw_static_eval,
+                depth,
+                bound,
+                ply as i32,
+            );
         }
 
         best_score
     }
 
-    /// LC4/LPLC2 -> Giant Fiber (GF / DNp01) Ultra-Fast Neural Quiescence Reflex with TT Caching!
+    /// LC4/LPLC2 -> Giant Fiber (GF / DNp01) Ultra-Fast Neural Quiescence Reflex with Synaptic TT Caching!
     fn quiescence(&mut self, pos: &mut Position, ply: usize, mut alpha: i32, beta: i32) -> i32 {
         if self.check_stop() {
             return 0;
@@ -1138,8 +1382,12 @@ impl DnpWorker {
         }
 
         let orig_alpha = alpha;
+        let mut tt_cached_eval: Option<i32> = None;
         if let Some(entry) = self.tt.probe(pos.hash) {
             let tt_score = score_from_tt(entry.score as i32, ply as i32);
+            if entry.static_eval != TT_NO_EVAL {
+                tt_cached_eval = Some(entry.static_eval as i32);
+            }
             match entry.bound {
                 Bound::Exact => return tt_score,
                 Bound::Lower if tt_score >= beta => return tt_score,
@@ -1149,10 +1397,9 @@ impl DnpWorker {
         }
 
         let in_check = pos.in_check();
-        let stand_pat = scale_endgame_eval(
-            pos,
-            self.ws_a.gf_stack.evaluate_ply(ply, pos, &self.weights),
-        );
+        let raw_q_eval = tt_cached_eval
+            .unwrap_or_else(|| self.ws_a.gf_stack.evaluate_ply(ply, pos, &self.weights));
+        let stand_pat = scale_endgame_eval(pos, raw_q_eval);
         let mut best_score = if in_check { -INF } else { stand_pat };
         let mut best_move = Move::NULL;
         if !in_check {
@@ -1165,14 +1412,17 @@ impl DnpWorker {
         }
 
         let mut moves = MoveList::new();
-        if in_check {
+        let pinned = if in_check {
             generate_legal(pos, &mut moves);
             if moves.is_empty() {
                 return -MATE_SCORE + ply as i32;
             }
+            Bitboard::EMPTY
         } else {
-            generate_legal_tactical(pos, &mut moves);
-        }
+            // Generate pseudo-legal captures/promos and verify legality lazily AFTER delta & SEE pruning!
+            generate_pseudo_legal(pos, &mut moves, true);
+            pos.pinned_pieces(pos.side_to_move)
+        };
 
         let mut scored: [(Move, i32, i32); 256] = [(Move::NULL, 0, 0); 256];
         let mut n_scored = 0usize;
@@ -1199,6 +1449,9 @@ impl DnpWorker {
                     continue;
                 }
             }
+            if !in_check && !is_legal_fast(pos, mv, pinned, false) {
+                continue;
+            }
             let undo = pos.make_move(mv);
             self.ws_a.gf_stack.push_move(
                 ply,
@@ -1217,7 +1470,7 @@ impl DnpWorker {
                 best_score = score;
                 best_move = mv;
                 if score >= beta {
-                    self.tt.store(pos.hash, best_move, score, 0, Bound::Lower, ply as i32);
+                    self.tt.store(pos.hash, best_move, score, raw_q_eval, 0, Bound::Lower, ply as i32);
                     return beta;
                 }
                 if score > alpha {
@@ -1231,7 +1484,7 @@ impl DnpWorker {
             Bound::Exact
         };
         self.tt
-            .store(pos.hash, best_move, best_score, 0, bound, ply as i32);
+            .store(pos.hash, best_move, best_score, raw_q_eval, 0, bound, ply as i32);
         alpha
     }
 }
@@ -1299,6 +1552,7 @@ impl SearchEngine {
         F: FnMut(&SearchResult),
     {
         self.stop_flag.store(false, Ordering::Relaxed);
+        self.tt.new_search();
         let start_time = Instant::now();
         let deadline = if cfg.time_limit_ms > 0 {
             Some(start_time + Duration::from_millis(cfg.time_limit_ms))

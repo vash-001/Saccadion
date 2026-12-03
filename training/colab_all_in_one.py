@@ -30,8 +30,8 @@ from pathlib import Path
 REPO_URL = "https://github.com/vash-001/Saccadion.git"
 MODEL_TIER = "apex30m"       # "tiny" | "nano" | "pro" (16M) | "apex30m" (~30M Saccadion-10 Lean-Apex!)
 DATA_SOURCE = "auto"         # "auto" (75% Fishtest + 25% Lichess 2000+ [%eval] + Diverse Puzzles + Survival)
-MAX_GAMES = 25000            # 25k Surgical-Filtered Elite games (~2.5M clean evaluated pos + 45k Puzzles + 100k Contrastive)
-MAX_CAUSAL_PUZZLES = 45000   # Balanced across ALL 16 diverse causal/tactical/endgame concepts!
+MAX_GAMES = 45000            # 45k Surgical-Filtered Elite games (~4.5M clean evaluated pos + 60k Puzzles + 260k Specialist/PPL1/PAM!)
+MAX_CAUSAL_PUZZLES = 60000   # Balanced across ALL 16 diverse causal/tactical/endgame concepts!
 EPOCHS = 10                  # 10-epoch Iterative Fly-Evolution generation (zero static overfitting; resume across Colab accounts!)
 BATCH_SIZE = 512             # Crisp optimizer updates/epoch for 30M Apex30M + 2L Giant Fiber!
 LR_MUON = 2.5e-3             # Calibrated Muon peak LR for 30M Apex30M
@@ -120,9 +120,9 @@ def main() -> None:
     # 3. Install lightweight Python packages
     run_cmd([sys.executable, "-m", "pip", "install", "-q", "optax", "python-chess", "zstandard", "matplotlib"])
 
-    # 4. Build or restore Pure-Rust tools (v17 = Saccadion-9.2 2-Layer CReLU NNUE Giant Fiber + Non-Blocking Async Stream B!)
+    # 4. Build or restore Pure-Rust tools (v19 = Saccadion-12.0 Calyx-MoE + LC4-GF + Staged-GNG + Calyx-8 Surgical Packer!)
     if in_colab and BUILD_RUST_TOOLS:
-        _ensure_rust_binaries(work_root, persist_root / "bin_v17")
+        _ensure_rust_binaries(work_root, persist_root / "bin_v19")
 
     # 5. Purge any stale in-memory `saccadion_tpu.*` submodules before importing!
     train_pkg_root = str(work_root / "training")
@@ -138,14 +138,15 @@ def main() -> None:
         download_and_pack_elite_causal_puzzles,
         fetch_and_prepare,
         generate_blunder_brilliant_shard,
+        generate_calyx_specialist_and_ppl1_shard,
         generate_looming_blunder_shard,
     )
     from saccadion_tpu.train import train_saccadion_smart
 
     print("JAX version:", jax.__version__, "| Devices:", jax.devices())
 
-    # 6. Download & organize RAM-hot elite chess dataset (15k Fishtest+Lichess + 45k Puzzles + 100k Contrastive!)
-    data_dir = persist_root / "data_v9_2_nnue"
+    # 6. Download & organize RAM-hot Saccadion-12.0 Biological Data-Brain (~4.8M surgical positions!)
+    data_dir = persist_root / "data_v12_surgical"
     shard_dir = data_dir / "shards"
     if not list(shard_dir.glob("train_random_*.sacc")):
         shard_dir = fetch_and_prepare(
@@ -166,6 +167,8 @@ def main() -> None:
             generate_looming_blunder_shard(shard_dir, max_samples=40000)
         if not (shard_dir / "train_random_contrastive.sacc").exists():
             generate_blunder_brilliant_shard(shard_dir, max_samples=60000)
+        if not (shard_dir / "train_random_calyx_ppl1_pam.sacc").exists():
+            generate_calyx_specialist_and_ppl1_shard(shard_dir, max_samples=160000)
 
     # 7. Launch Smart Epoch-by-Epoch Causal TPU Training with 50x FastCache, PCGrad, Persistent dFB Replay, & CPU Arena
     cfg = {
@@ -175,8 +178,8 @@ def main() -> None:
         "apex30m": SaccadionConfig.apex30m,
     }[MODEL_TIER]()
 
-    ckpt_dir = persist_root / f"checkpoints_{MODEL_TIER}_v10_apex"
-    export_dir = persist_root / f"exports_{MODEL_TIER}_v10_apex"
+    ckpt_dir = persist_root / f"checkpoints_{MODEL_TIER}_v12_databrain"
+    export_dir = persist_root / f"exports_{MODEL_TIER}_v12_databrain"
     fast_cache = Path("/content/sacc_cache") if in_colab else (data_dir / "cache")
 
     _, history = train_saccadion_smart(

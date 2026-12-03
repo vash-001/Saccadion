@@ -18,6 +18,7 @@ from .config import (
     GF_H1,
     GF_H2,
     GRAPH_EDGE_TYPES,
+    LC4_LOOMING_DIM,
     OPTIC_LAYERS,
     PLASTIC_RANK,
     SACCNET_MAGIC,
@@ -126,6 +127,7 @@ SACCNET_TENSOR_ORDER = [
     "a_gf_l2_b",
     "a_gf_out_w",
     "a_gf_out_b",
+    "a_gf_looming_w",
 ]
 
 
@@ -277,6 +279,7 @@ def init_numpy_params(cfg: SaccadionConfig, seed: int = 1234) -> Dict[str, np.nd
         "a_gf_l2_b": np.full((stacks, GF_H2), 0.20, dtype=np.float32),
         "a_gf_out_w": u((stacks, GF_H2), (1.0 / GF_H2) ** 0.5 * 0.25),
         "a_gf_out_b": np.zeros((stacks,), dtype=np.float32),
+        "a_gf_looming_w": u((stacks, GF_H1, LC4_LOOMING_DIM), 0.08),
     }
 
 

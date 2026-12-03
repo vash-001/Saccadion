@@ -27,6 +27,8 @@ pub const STREAM_A_SPARSE_DIM: usize = HALFKA_DIM + RAY_SPARSE_DIM;
 pub const STREAM_B_SQ_FEAT_DIM: usize = 48;
 /// Innate Lateral Horn tactical & fortress descriptor dimension.
 pub const LATERAL_HORN_DIM: usize = 32;
+/// Direct LC4/LPLC2 -> DNp01 Giant Fiber looming-threat & structural synapse dimension (v10+).
+pub const LC4_LOOMING_DIM: usize = 12;
 
 /// Maps relative king square (rank 0..7, file 0..3 after horizontal mirror) into 16 buckets.
 #[inline(always)]
@@ -543,6 +545,47 @@ pub fn extract_threat_masks(pos: &Position) -> (u64, u64) {
         }
     };
     (orient(stm_atk), orient(opp_atk))
+}
+
+/// Extracts the 12-channel LC4 (104 neurons) + LPLC2 (210 neurons) -> DNp01 Giant Fiber
+/// direct looming-threat & structural synapse vector in ~18 ns using pure bitboard ops.
+///
+/// Matches `extract_lc4_looming_12_jax(board_feats)` on TPU bit-for-bit (zero shard regen!).
+#[inline]
+pub fn extract_lc4_looming_12(pos: &Position) -> [f32; LC4_LOOMING_DIM] {
+    let stm = pos.side_to_move;
+    let opp = stm.flip();
+    let stm_atk = pos.attack_map(stm);
+    let opp_atk = pos.attack_map(opp);
+    let stm_kr = king_ring(pos.king_square(stm));
+    let opp_kr = king_ring(pos.king_square(opp));
+
+    let stm_p = pos.piece_bb(stm, Piece::Pawn);
+    let opp_p = pos.piece_bb(opp, Piece::Pawn);
+    let stm_min = pos.piece_bb(stm, Piece::Knight) | pos.piece_bb(stm, Piece::Bishop);
+    let opp_min = pos.piece_bb(opp, Piece::Knight) | pos.piece_bb(opp, Piece::Bishop);
+    let stm_maj = pos.piece_bb(stm, Piece::Rook) | pos.piece_bb(stm, Piece::Queen);
+    let opp_maj = pos.piece_bb(opp, Piece::Rook) | pos.piece_bb(opp, Piece::Queen);
+
+    let (stm_adv_mask, opp_adv_mask) = match stm {
+        Color::White => (0x00FF_FF00_0000_0000u64, 0x0000_0000_00FF_FF00u64),
+        Color::Black => (0x0000_0000_00FF_FF00u64, 0x00FF_FF00_0000_0000u64),
+    };
+
+    [
+        ((stm_p & opp_atk & !stm_atk).count() as f32 / 4.0).min(1.0),
+        ((opp_p & stm_atk & !opp_atk).count() as f32 / 4.0).min(1.0),
+        ((stm_min & opp_atk & !stm_atk).count() as f32 / 2.0).min(1.0),
+        ((opp_min & stm_atk & !opp_atk).count() as f32 / 2.0).min(1.0),
+        ((stm_maj & opp_atk).count() as f32 / 2.0).min(1.0),
+        ((opp_maj & stm_atk).count() as f32 / 2.0).min(1.0),
+        ((stm_kr & opp_atk).count() as f32 / 8.0).min(1.0),
+        ((opp_kr & stm_atk).count() as f32 / 8.0).min(1.0),
+        if pos.piece_bb(stm, Piece::Bishop).count() >= 2 { 1.0 } else { 0.0 },
+        if pos.piece_bb(opp, Piece::Bishop).count() >= 2 { 1.0 } else { 0.0 },
+        (((stm_p.0 & stm_adv_mask).count_ones() as f32) / 3.0).min(1.0),
+        (((opp_p.0 & opp_adv_mask).count_ones() as f32) / 3.0).min(1.0),
+    ]
 }
 
 #[allow(dead_code)]

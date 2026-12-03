@@ -145,6 +145,8 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
         .unwrap_or(4)
         .min(n.max(1));
     let chunk = (n + n_threads - 1) / n_threads;
+    let calyx_counts: [std::sync::atomic::AtomicUsize; 8] = std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0));
+    let calyx_ref = &calyx_counts;
 
     std::thread::scope(|scope| {
         let mut rem_sp_s = sp_stm.as_mut_slice();
@@ -196,8 +198,10 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
             rem_th = rest;
 
             scope.spawn(move || {
+                let mut local_calyx = [0usize; 8];
                 for (i, rec) in recs_slice.iter().enumerate() {
                     let pos = rec.to_position();
+                    local_calyx[pos.calyx_regime_bucket() & 7] += 1;
                     let (fs, fo) = extract_bilateral_sparse(&pos);
                     let dst_s = &mut c_sp_s[i * MAX_SPARSE_CACHE..(i + 1) * MAX_SPARSE_CACHE];
                     for (k, &idx) in fs.as_slice().iter().take(MAX_SPARSE_CACHE).enumerate() {
@@ -257,6 +261,9 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
                         c_th[i * 64 + sq] = if (tm & (1u64 << sq)) != 0 { 1 } else { 0 };
                     }
                 }
+                for b in 0..8 {
+                    calyx_ref[b].fetch_add(local_calyx[b], std::sync::atomic::Ordering::Relaxed);
+                }
             });
         }
     });
@@ -287,6 +294,11 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
     fs::write(out_cache_dir.join("meta.json"), meta_json).expect("write meta.json");
 
     let dt = t0.elapsed().as_secs_f64();
+    let cc: Vec<usize> = calyx_counts
+        .iter()
+        .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    let nf = (n as f64).max(1.0);
     println!(
         "Rust predecoded {} records across {} threads in {:.2}s ({:.0} pos/s) -> {}",
         n,
@@ -294,6 +306,17 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
         dt,
         n as f64 / dt.max(1e-6),
         out_cache_dir.display()
+    );
+    println!(
+        "  Calyx-8 MoE Coverage: B0(PawnK)={:.1}% B1(Minor)={:.1}% B2(Rook)={:.1}% B3(NoQ)={:.1}% B4(QEnd)={:.1}% B5(SacAsym)={:.1}% B6(OpenQ)={:.1}% B7(Closed)={:.1}%",
+        100.0 * cc[0] as f64 / nf,
+        100.0 * cc[1] as f64 / nf,
+        100.0 * cc[2] as f64 / nf,
+        100.0 * cc[3] as f64 / nf,
+        100.0 * cc[4] as f64 / nf,
+        100.0 * cc[5] as f64 / nf,
+        100.0 * cc[6] as f64 / nf,
+        100.0 * cc[7] as f64 / nf,
     );
 }
 

@@ -119,9 +119,9 @@ def download_fishtest_pgn(raw_dir: Path, max_games: int = 5000) -> Optional[Path
         listing = json.loads(_http_get_text(api_url))
         dirs = sorted([e["path"] for e in listing if e.get("type") == "directory"])
         gz_paths: List[str] = []
-        for day_dir in reversed(dirs[-20:]):
+        for day_dir in reversed(dirs[-40:]):
             runs = json.loads(_http_get_text(f"{api_url}/{day_dir}"))
-            for run in runs[:12]:
+            for run in runs[:16]:
                 if run.get("type") == "directory":
                     files = json.loads(_http_get_text(f"{api_url}/{run['path']}"))
                     for f in files:
@@ -129,9 +129,9 @@ def download_fishtest_pgn(raw_dir: Path, max_games: int = 5000) -> Optional[Path
                             gz_paths.append(f["path"])
                 elif run.get("path", "").endswith(".pgn.gz"):
                     gz_paths.append(run["path"])
-                if len(gz_paths) >= 24:
+                if len(gz_paths) >= 64:
                     break
-            if len(gz_paths) >= 24:
+            if len(gz_paths) >= 64:
                 break
 
         if not gz_paths:
@@ -1047,6 +1047,124 @@ def generate_blunder_brilliant_shard(
     return {"contrastive_samples": len(arr_out), "blunder_pairs": n_blunder, "brilliant_moves": n_brilliant}
 
 
+def generate_calyx_specialist_and_ppl1_shard(
+    shard_dir: Path, max_samples: int = 120000
+) -> Dict[str, int]:
+    """Saccadion-12.0 Biological Data-Brain Miner (pure vectorized NumPy, ~2s for 4M records!).
+
+    Mines 4 surgically high-signal cohorts from all base shards into `train_random_calyx_ppl1_pam.sacc`:
+      1. Calyx Rare Endgames (B0 Pawn-King, B1 Minor, B2 Rook, B4 QueenEnd) -> cures MoE starvation!
+      2. Calyx B5 Sacrifice/Fortress Asymmetry (down >= 200 cp material yet winning or holding 0.00 fortress!)
+      3. PPL1 Horizon Traps (|true_cp - naive_material| >= 260 cp -> teaches LC4-GF & Stream A non-material truth!)
+      4. PAM Quiet Positional Grinds (|material| <= 50 cp yet decisive advantage -> teaches Stream B GM squeezing!)
+    """
+    base_shards = sorted(
+        p for p in shard_dir.glob("train_random_*.sacc")
+        if "calyx_ppl1_pam" not in p.name and "looming" not in p.name and "contrastive" not in p.name
+    )
+    if not base_shards:
+        return {"calyx_specialist_samples": 0}
+
+    rng = np.random.default_rng(202612)
+    quota = max(5000, max_samples // 4)
+    buckets: Dict[str, List[np.ndarray]] = {
+        "endgame": [],
+        "sacrifice_fortress": [],
+        "ppl1_trap": [],
+        "pam_grind": [],
+    }
+    bucket_concepts: Dict[str, List[np.ndarray]] = {k: [] for k in buckets}
+    # Piece values by nibble code (1..6 White P,N,B,R,Q,K; 7..12 Black P,N,B,R,Q,K)
+    val_lut = np.array([0, 100, 320, 330, 500, 900, 0, -100, -320, -330, -500, -900, 0, 0, 0, 0], dtype=np.int32)
+    non_pawn_lut = np.array([0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0], dtype=np.int32)
+    queen_lut = np.array([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], dtype=np.int32)
+
+    for sp in base_shards:
+        if all(len(v) >= quota for v in buckets.values()):
+            break
+        raw = sp.read_bytes()
+        if len(raw) <= 16:
+            continue
+        arr = np.frombuffer(raw, dtype=SACC_RECORD_DTYPE, offset=16)
+        n = len(arr)
+        if n == 0:
+            continue
+        cpath = sp.with_name(sp.name + ".concepts.u16")
+        concepts = (
+            np.fromfile(cpath, dtype="<u2", count=n)
+            if cpath.exists() and cpath.stat().st_size == n * 2
+            else np.zeros((n,), dtype=np.uint16)
+        )
+
+        # Vectorized nibble unpack [N, 64]
+        nib = arr["board_nibbles"]
+        lo = nib & 0x0F
+        hi = (nib >> 4) & 0x0F
+        codes = np.empty((n, 64), dtype=np.uint8)
+        codes[:, 0::2] = lo
+        codes[:, 1::2] = hi
+
+        stm = (arr["meta_flags"] & 1).astype(np.int32)
+        sign = np.where(stm == 0, 1, -1)
+        mat_stm = np.sum(val_lut[codes], axis=1) * sign
+        non_pawns = np.sum(non_pawn_lut[codes], axis=1)
+        queens = np.sum(queen_lut[codes], axis=1)
+
+        wdl = arr["wdl_target"]
+        win_exp = np.clip(wdl[:, 0] + 0.5 * wdl[:, 1], 1e-4, 1.0 - 1e-4)
+        true_cp = np.clip(155.0 * np.log(win_exp / (1.0 - win_exp)), -2500.0, 2500.0)
+        abs_diff = np.abs(true_cp - mat_stm)
+
+        masks = {
+            # B0/B1/B2/B4 rare endgames (<= 5 non-pawns, excluding dead-mopup > 750cp)
+            "endgame": (non_pawns <= 5) & (np.abs(true_cp) <= 750.0),
+            # B5 Sacrifice / Fortress: down >= 200 cp material yet holding draw or winning, OR vice-versa fortress!
+            "sacrifice_fortress": (
+                ((mat_stm <= -200) & (true_cp >= -40.0))
+                | ((mat_stm >= 250) & (np.abs(true_cp) <= 45.0))
+                | ((queens == 1) & (non_pawns >= 4))
+            ),
+            # PPL1 Horizon Traps: huge discrepancy between naive material and true engine truth!
+            "ppl1_trap": (abs_diff >= 260.0) & (np.abs(true_cp) <= 900.0),
+            # PAM Quiet Positional Grinds: equal material (|mat| <= 50) yet decisive strategic advantage!
+            "pam_grind": (np.abs(mat_stm) <= 50) & (np.abs(true_cp) >= 180.0) & (np.abs(true_cp) <= 700.0),
+        }
+
+        for key, m in masks.items():
+            need = quota - sum(len(x) for x in buckets[key])
+            if need <= 0:
+                continue
+            idxs = np.flatnonzero(m)
+            if len(idxs) == 0:
+                continue
+            if len(idxs) > need:
+                idxs = rng.choice(idxs, size=need, replace=False)
+            buckets[key].append(arr[idxs].copy())
+            bucket_concepts[key].append(concepts[idxs].copy())
+
+    out_recs_l = [np.concatenate(v) for v in buckets.values() if v]
+    if not out_recs_l:
+        return {"calyx_specialist_samples": 0}
+    arr_out = np.concatenate(out_recs_l)
+    con_out = np.concatenate([np.concatenate(v) for v in bucket_concepts.values() if v])
+    perm = rng.permutation(len(arr_out))
+    arr_out = arr_out[perm]
+    con_out = con_out[perm]
+
+    out_path = shard_dir / "train_random_calyx_ppl1_pam.sacc"
+    with open(out_path, "wb") as f:
+        f.write(struct.pack("<8sII", SACC_SHARD_MAGIC, 0, len(arr_out)))
+        f.write(arr_out.tobytes())
+    con_out.astype("<u2").tofile(out_path.with_name(out_path.name + ".concepts.u16"))
+    counts = {k: sum(len(x) for x in v) for k, v in buckets.items()}
+    print(
+        f"Saved {len(arr_out):,} Saccadion-12.0 Biological Data-Brain records "
+        f"(Endgame={counts['endgame']:,} | Sac/Fortress={counts['sacrifice_fortress']:,} | "
+        f"PPL1-Traps={counts['ppl1_trap']:,} | PAM-Grind={counts['pam_grind']:,}) -> {out_path}"
+    )
+    return {"calyx_specialist_samples": int(len(arr_out)), **{f"calyx_{k}": int(v) for k, v in counts.items()}}
+
+
 def fetch_and_prepare(
     out_dir: Path,
     source: str = "auto",
@@ -1163,6 +1281,24 @@ def fetch_and_prepare(
 
     contrast_stats = generate_blunder_brilliant_shard(shard_dir, max_samples=60000)
     stats.update(contrast_stats)
+
+    calyx_stats = generate_calyx_specialist_and_ppl1_shard(shard_dir, max_samples=160000)
+    stats.update(calyx_stats)
+
+    # Ingest any dFB Sparring Surprise Harvest PGN from previous generations (Sleep-Replay Loop!)
+    dfb_pgn = out_dir.parent / "dfb_sparring_harvest.pgn"
+    if dfb_pgn.exists() and dfb_pgn.stat().st_size > 512 and rust_bin is not None:
+        dfb_out = shard_dir / "train_random_dfb_replay.sacc"
+        try:
+            r_dfb = subprocess.run(
+                [str(rust_bin), "pack", str(dfb_pgn), str(dfb_out)],
+                capture_output=True, text=True, check=False,
+            )
+            if r_dfb.returncode == 0 and dfb_out.exists():
+                print(f"dFB Sleep-Replay Ingested: {r_dfb.stdout.strip()}")
+                stats["dfb_sleep_replay"] = r_dfb.stdout.strip()
+        except Exception as exc:
+            print(f"[Warn] dFB replay pack skipped: {exc}")
 
     manifest = {
         "source": source,

@@ -497,7 +497,7 @@ fn main() {
         }
         match tokens[0] {
             "uci" => {
-                println!("id name Saccadion 10.3 (Drosophila DN-Neuromod-Graph)");
+                println!("id name Saccadion 12.0 (Drosophila Calyx-MoE+LC4-GF+Staged-GNG+PPL1/PAM)");
                 println!("id author Saccadion Research Team");
                 println!("option name Hash type spin default {} min 1 max 4096", hash_mb);
                 println!("option name Threads type spin default {} min 1 max 64", default_threads);

@@ -6,7 +6,7 @@
 //! - Lateral Horn 98.2%-Inhibitory Innate Veto Circuit
 //! - SMP/CRE/SIP Convergence Hub + Octopamine Gain + Bounded Eligibility-Trace Dopamine
 
-use crate::config::{GF_H1, GF_H2};
+use crate::config::{GF_H1, GF_H2, GF_LOOMING_DIM};
 use crate::plasticity::{DopaminePlasticityState, SparseActiveKc};
 use crate::simd::{
     add_inplace_f32, add_inplace_i16, axpy_f32, dot_f32, giant_fiber_pairwise_fill_i16,
@@ -14,9 +14,19 @@ use crate::simd::{
 };
 use crate::weights::{SaccadionWeights, FT_I16_INV_SCALE};
 use saccadion_chess::features::{
-    extract_bilateral_sparse, extract_lateral_horn_features, halfka_feature_index, king_bucket,
-    HALFKA_DIM, NUM_KING_BUCKETS,
+    extract_bilateral_sparse, extract_lateral_horn_features, extract_lc4_looming_12,
+    halfka_feature_index, king_bucket, HALFKA_DIM, NUM_KING_BUCKETS,
 };
+
+#[inline(always)]
+fn eval_stack_idx(pos: &Position, w: &SaccadionWeights) -> usize {
+    let raw = if w.version >= 10 {
+        pos.calyx_regime_bucket()
+    } else {
+        pos.phase_bucket()
+    };
+    raw.min(w.cfg.num_phase_stacks - 1)
+}
 use saccadion_chess::position::Position;
 use saccadion_chess::types::{Color, Move, MoveFlags, Piece, Square};
 use saccadion_chess::Bitboard;
@@ -534,7 +544,7 @@ impl GiantFiberStack {
         let entry = &self.entries[ply.min(MAX_GF_PLY - 1)];
         let ab = self.ab_dim;
         let half_ab = ab / 2;
-        let stack = pos.phase_bucket().min(w.cfg.num_phase_stacks - 1);
+        let stack = eval_stack_idx(pos, w);
         let stm_i = pos.side_to_move.index();
         let opp_i = stm_i ^ 1;
 
@@ -546,7 +556,7 @@ impl GiantFiberStack {
         let gf_off = stack * ab;
         let skip = dot_f32(pair_sl, &w.a_gf_w[gf_off..gf_off + ab]) + w.a_gf_b[stack];
         let mlp = if w.a_gf_mlp_active {
-            eval_gf_mlp_i8(pair_sl, stack, ab, w)
+            eval_gf_mlp_i8(pair_sl, pos, stack, ab, w)
         } else {
             0.0
         };
@@ -556,12 +566,27 @@ impl GiantFiberStack {
     }
 }
 
-/// L1-resident AVX2 INT8 2-Layer NNUE Giant Fiber MLP: `ab_dim -> 32 (CReLU) -> 32 (CReLU) -> 1`.
+/// L1-resident AVX2 INT8 2-Layer NNUE Giant Fiber MLP: `ab_dim (+ LC4/LPLC2 looming 12) -> 32 -> 32 -> 1`.
 #[inline(always)]
-fn eval_gf_mlp_i8(pair: &[f32], stack: usize, ab: usize, w: &SaccadionWeights) -> f32 {
+fn eval_gf_mlp_i8(pair: &[f32], pos: &Position, stack: usize, ab: usize, w: &SaccadionWeights) -> f32 {
     let mut h1 = [0.0f32; GF_H1];
     let l1_q = &w.a_gf_l1_i8[stack];
     matvec_i8_f32(&l1_q.data, &l1_q.scales, pair, GF_H1, ab, &mut h1);
+    if w.a_gf_looming_active {
+        let loom = extract_lc4_looming_12(pos);
+        let mut h_loom = [0.0f32; GF_H1];
+        let lw_off = stack * GF_H1 * GF_LOOMING_DIM;
+        matvec_f32(
+            &w.a_gf_looming_w[lw_off..lw_off + GF_H1 * GF_LOOMING_DIM],
+            &loom,
+            GF_H1,
+            GF_LOOMING_DIM,
+            &mut h_loom,
+        );
+        for j in 0..GF_H1 {
+            h1[j] += h_loom[j];
+        }
+    }
     let l1_b = &w.a_gf_l1_b[stack * GF_H1..(stack + 1) * GF_H1];
     for j in 0..GF_H1 {
         h1[j] = (h1[j] + l1_b[j]).clamp(0.0, 1.0);
@@ -579,10 +604,25 @@ fn eval_gf_mlp_i8(pair: &[f32], stack: usize, ab: usize, w: &SaccadionWeights) -
 
 /// Exact FP32 reference for the 2-Layer NNUE Giant Fiber MLP (used in JAX <-> Rust parity tests).
 #[inline(always)]
-fn eval_gf_mlp_fp32(pair: &[f32], stack: usize, ab: usize, w: &SaccadionWeights) -> f32 {
+fn eval_gf_mlp_fp32(pair: &[f32], pos: &Position, stack: usize, ab: usize, w: &SaccadionWeights) -> f32 {
     let mut h1 = [0.0f32; GF_H1];
     let l1_w = &w.a_gf_l1_w[stack * GF_H1 * ab..(stack + 1) * GF_H1 * ab];
     matvec_f32(l1_w, pair, GF_H1, ab, &mut h1);
+    if w.a_gf_looming_active {
+        let loom = extract_lc4_looming_12(pos);
+        let mut h_loom = [0.0f32; GF_H1];
+        let lw_off = stack * GF_H1 * GF_LOOMING_DIM;
+        matvec_f32(
+            &w.a_gf_looming_w[lw_off..lw_off + GF_H1 * GF_LOOMING_DIM],
+            &loom,
+            GF_H1,
+            GF_LOOMING_DIM,
+            &mut h_loom,
+        );
+        for j in 0..GF_H1 {
+            h1[j] += h_loom[j];
+        }
+    }
     let l1_b = &w.a_gf_l1_b[stack * GF_H1..(stack + 1) * GF_H1];
     for j in 0..GF_H1 {
         h1[j] = (h1[j] + l1_b[j]).clamp(0.0, 1.0);
@@ -691,7 +731,7 @@ pub fn evaluate_giant_fiber_cp(
     let cfg = &w.cfg;
     let (ab_dim, _, _) = cfg.lobe_dims_per_hemi();
     let half_ab = ab_dim / 2;
-    let stack = pos.phase_bucket().min(cfg.num_phase_stacks - 1);
+    let stack = eval_stack_idx(pos, w);
 
     let stm = pos.side_to_move;
     let opp = stm.flip();
@@ -712,7 +752,7 @@ pub fn evaluate_giant_fiber_cp(
     let gf_off = stack * ab_dim;
     let skip = dot_f32(pair_sl, &w.a_gf_w[gf_off..gf_off + ab_dim]) + w.a_gf_b[stack];
     let mlp = if w.a_gf_mlp_active {
-        eval_gf_mlp_i8(pair_sl, stack, ab_dim, w)
+        eval_gf_mlp_i8(pair_sl, pos, stack, ab_dim, w)
     } else {
         0.0
     };
@@ -730,7 +770,7 @@ pub fn evaluate_giant_fiber_fp32(
     let cfg = &w.cfg;
     let (ab_dim, _, _) = cfg.lobe_dims_per_hemi();
     let half_ab = ab_dim / 2;
-    let stack = pos.phase_bucket().min(cfg.num_phase_stacks - 1);
+    let stack = eval_stack_idx(pos, w);
     let stm = pos.side_to_move;
     let opp = stm.flip();
     let mut pair = [0.0f32; 1024];
@@ -758,7 +798,7 @@ pub fn evaluate_giant_fiber_fp32(
     let gf_off = stack * ab_dim;
     let skip = dot_f32(pair_sl, &w.a_gf_w[gf_off..gf_off + ab_dim]) + w.a_gf_b[stack];
     let mlp = if w.a_gf_mlp_active {
-        eval_gf_mlp_fp32(pair_sl, stack, ab_dim, w)
+        eval_gf_mlp_fp32(pair_sl, pos, stack, ab_dim, w)
     } else {
         0.0
     };
@@ -785,7 +825,7 @@ pub fn evaluate_stream_a(
     let (ab_dim, gamma_dim, apbp_dim) = cfg.lobe_dims_per_hemi();
     let claws = cfg.flyhash_claws;
     let mbon_dim = cfg.mbon_dim;
-    let stack = pos.phase_bucket().min(cfg.num_phase_stacks - 1);
+    let stack = eval_stack_idx(pos, w);
 
     // 1. Bilateral Isolated Feature Accumulation (100% Ipsilateral)
     //    HalfKA + SEZ Innate Valence via Finny Cache + T4/T5 FullRays ON/OFF sparse indices

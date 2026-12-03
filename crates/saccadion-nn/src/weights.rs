@@ -4,8 +4,8 @@
 //! checkpoints load directly into Pure Rust with bit-verified numerical parity.
 
 use crate::config::{
-    build_flyhash_claws, splitmix64, ModelConfig, AMACRINE_RANK, GF_H1, GF_H2, GRAPH_EDGE_TYPES,
-    OPTIC_LAYERS, PLASTIC_RANK, SACCNET_MAGIC, SACCNET_VERSION,
+    build_flyhash_claws, splitmix64, ModelConfig, AMACRINE_RANK, GF_H1, GF_H2, GF_LOOMING_DIM,
+    GRAPH_EDGE_TYPES, OPTIC_LAYERS, PLASTIC_RANK, SACCNET_MAGIC, SACCNET_VERSION,
 };
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -359,6 +359,15 @@ pub struct SaccadionWeights {
     pub a_gf_out_w: Vec<f32>,        // [num_phase_stacks * GF_H2]
     pub a_gf_out_b: Vec<f32>,        // [num_phase_stacks]
 
+    // ==================== SACCADION-11 LC4/LPLC2 -> DNp01 LOOMING SYNAPSE (v10!) ====================
+    /// Loaded/active SACCNET format version (v10+ activates Calyx 8-Compartment Ecological MoE
+    /// & LC4/LPLC2 direct looming synapse; v3..=9 loads seamlessly in legacy mode!).
+    pub version: u32,
+    /// Direct LC4 (104) + LPLC2 (210) -> DNp01 Giant Fiber looming-threat & structural weights:
+    /// [num_phase_stacks * GF_H1 * GF_LOOMING_DIM] (12 KB L1-resident!).
+    pub a_gf_looming_w: Vec<f32>,
+    pub a_gf_looming_active: bool,
+
     // ==================== DERIVED RUNTIME AVX2 INT16/INT8 CACHE (NOT ON DISK) ====================
     /// Pre-quantized INT16 feature transformer & tightly packed alpha/beta Giant Fiber rows.
     pub a_ft_weight_i16: Vec<i16>,
@@ -611,6 +620,9 @@ impl SaccadionWeights {
             a_gf_l2_b,
             a_gf_out_w,
             a_gf_out_b,
+            version: SACCNET_VERSION,
+            a_gf_looming_w: alloc_init(stacks * GF_H1 * GF_LOOMING_DIM, 0.08, &mut rng),
+            a_gf_looming_active: true,
             a_ft_weight_i16,
             a_ft_ab_i16,
             a_ft_bias_i16,
@@ -857,6 +869,7 @@ impl SaccadionWeights {
         write_slice(&mut w, &self.a_gf_l2_b)?;
         write_slice(&mut w, &self.a_gf_out_w)?;
         write_slice(&mut w, &self.a_gf_out_b)?;
+        write_slice(&mut w, &self.a_gf_looming_w)?;
 
         w.flush()
     }
@@ -1121,6 +1134,12 @@ impl SaccadionWeights {
                 )
             };
 
+        let (a_gf_looming_w, a_gf_looming_active) = if ver >= 10 {
+            (read_vec(&mut r, stacks * GF_H1 * GF_LOOMING_DIM)?, true)
+        } else {
+            (vec![0.0; stacks * GF_H1 * GF_LOOMING_DIM], false)
+        };
+
         let a_ft_weight_i16 = quantize_to_i16(&a_ft_weight);
         let a_ft_ab_i16 = pack_ab_lobe_i16(&a_ft_weight_i16, cfg.sparse_input_dim, cfg.acc_dim, ab_dim);
         let a_ft_bias_i16 = quantize_to_i16(&a_ft_bias);
@@ -1242,6 +1261,9 @@ impl SaccadionWeights {
             a_gf_l2_b,
             a_gf_out_w,
             a_gf_out_b,
+            version: ver,
+            a_gf_looming_w,
+            a_gf_looming_active,
             a_ft_weight_i16,
             a_ft_ab_i16,
             a_ft_bias_i16,

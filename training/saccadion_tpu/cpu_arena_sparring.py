@@ -192,7 +192,7 @@ def discover_and_install_multi_engines() -> Tuple[List[EngineSpec], Optional[Pat
     sf_bin = find_or_install_stockfish()
 
     # On Colab Linux VM, always refresh apt index once before installing diverse UCI engines!
-    extra_apt_pkgs = ["toga2", "fruit", "glaurung", "gnuchess"]
+    extra_apt_pkgs = ["toga2", "fruit", "glaurung", "gnuchess", "fairy-stockfish"]
     if Path("/content").exists() and shutil.which("apt-get"):
         missing = [p for p in extra_apt_pkgs if not (shutil.which(p) or Path(f"/usr/games/{p}").exists())]
         if missing:
@@ -217,6 +217,32 @@ def discover_and_install_multi_engines() -> Tuple[List[EngineSpec], Optional[Pat
                     )
                 except Exception:
                     pass
+
+    # Also fetch modern elite Linux UCI engines (Weiss ~3050, Berserk ~3500) on Colab if absent!
+    if Path("/content").exists():
+        import urllib.request
+        bin_dir = Path("/content/bin")
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        modern_downloads = [
+            (
+                "weiss",
+                "https://github.com/TerjeKir/weiss/releases/download/v2.0/weiss-2.0-linux-avx2",
+            ),
+            (
+                "berserk",
+                "https://github.com/jhonnold/berserk/releases/download/13/berserk-13-x64-avx2",
+            ),
+        ]
+        for bname, url in modern_downloads:
+            dst = bin_dir / bname
+            if not dst.exists():
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "Saccadion-Arena/2.0"})
+                    with urllib.request.urlopen(req, timeout=25) as resp, open(dst, "wb") as out:
+                        shutil.copyfileobj(resp, out)
+                    os.chmod(dst, 0o755)
+                except Exception:
+                    dst.unlink(missing_ok=True)
 
     gauntlet: List[EngineSpec] = [
         EngineSpec("Baseline-Material-d2", "Baseline", 900, None),
@@ -282,6 +308,27 @@ def discover_and_install_multi_engines() -> Tuple[List[EngineSpec], Optional[Pat
             [],
             {"Hash": "16"},
             [("Toga2-d3", 1800, 3), ("Toga2-d4", 2100, 4), ("Toga2-d5", 2400, 5), ("Toga-II", 2800, None)],
+        ),
+        (
+            "FairySF",
+            ["fairy-stockfish", "/usr/games/fairy-stockfish", "/usr/bin/fairy-stockfish"],
+            [],
+            {"Threads": "1", "Hash": "16"},
+            [("FairySF-d4", 2150, 4), ("FairySF-d6", 2500, 6), ("FairySF-d8", 2800, 8)],
+        ),
+        (
+            "Weiss",
+            ["/content/bin/weiss", "weiss"],
+            [],
+            {"Threads": "1", "Hash": "16"},
+            [("Weiss-d5", 2250, 5), ("Weiss-d7", 2600, 7), ("Weiss-2.0", 3000, None)],
+        ),
+        (
+            "Berserk",
+            ["/content/bin/berserk", "berserk"],
+            [],
+            {"Threads": "1", "Hash": "16"},
+            [("Berserk-d6", 2550, 6), ("Berserk-d8", 2900, 8), ("Berserk-13", 3450, None)],
         ),
     ]
     for family, paths, extra_args, opts, tiers in third_party_defs:
@@ -375,11 +422,31 @@ class _UciProcess:
             self.proc.stdin.flush()
 
     def _read_until(self, token: str, timeout_s: float = 10.0) -> List[str]:
+        import select as _select
+
         lines: List[str] = []
         t0 = time.time()
-        while time.time() - t0 < timeout_s:
+        use_select = os.name != "nt"
+        while True:
+            rem = timeout_s - (time.time() - t0)
+            if rem <= 0.0:
+                if token == "bestmove":
+                    try:
+                        self._send("stop")
+                    except Exception:
+                        pass
+                break
             if self.proc.stdout is None:
                 break
+            if use_select:
+                try:
+                    ready, _, _ = _select.select([self.proc.stdout], [], [], min(rem, 0.5))
+                    if not ready:
+                        if self.proc.poll() is not None:
+                            break
+                        continue
+                except Exception:
+                    pass
             line = self.proc.stdout.readline()
             if not line:
                 break
@@ -877,6 +944,12 @@ class StockfishSparringArena:
                 sacc_is_white = ((local_game + worker_id) % 2) == 0
                 local_game += 1
                 sacc_positions: List[Tuple[str, int]] = []
+                # dFB Sleep-Replay Harvest: record SAN + White-POV eval for every move vs >= 2200 Elo engines!
+                pgn_moves_san: List[Tuple[str, Optional[float]]] = []
+                b_init = chess.Board()
+                for m0 in board.move_stack:
+                    pgn_moves_san.append((b_init.san(m0), None))
+                    b_init.push(m0)
                 recent_ucis: List[str] = [m.uci() for m in board.move_stack[-6:]]
                 last_sacc_cp = 0
                 last_live_flush = time.time()
@@ -905,15 +978,19 @@ class StockfishSparringArena:
                         last_live_flush = time.time()
 
                     is_sacc_turn = (board.turn == chess.WHITE) == sacc_is_white
+                    turn_cp: Optional[int] = None
                     if is_sacc_turn:
                         mv_u, cp = sacc_proc.go(board.fen(), movetime_ms=self.movetime_ms)
                         if cp is not None:
                             last_sacc_cp = int(cp)
+                            turn_cp = int(cp)
                         sacc_positions.append((board.fen(), last_sacc_cp))
                     else:
                         if opp_proc is not None:
                             opp_time = max(35, self.movetime_ms // 2) if spec.is_stockfish else max(40, self.movetime_ms // 2)
-                            mv_u, _ = opp_proc.go(board.fen(), movetime_ms=opp_time, depth=spec.search_depth)
+                            mv_u, opp_cp = opp_proc.go(board.fen(), movetime_ms=opp_time, depth=spec.search_depth)
+                            if opp_cp is not None:
+                                turn_cp = int(opp_cp)
                         else:
                             mv_u = _baseline_d2_move(board, rng).uci()
 
@@ -923,6 +1000,13 @@ class StockfishSparringArena:
                         mv = chess.Move.from_uci(mv_u)
                         if mv not in board.legal_moves:
                             break
+                        san_str = board.san(mv)
+                        w_eval_pawns = (
+                            (float(turn_cp) / 100.0 if board.turn == chess.WHITE else -float(turn_cp) / 100.0)
+                            if turn_cp is not None
+                            else None
+                        )
+                        pgn_moves_san.append((san_str, w_eval_pawns))
                         board.push(mv)
                         recent_ucis.append(mv_u)
                     except Exception:
@@ -941,9 +1025,40 @@ class StockfishSparringArena:
                     sacc_mat = w_mat if sacc_is_white else -w_mat
                     score = 1.0 if sacc_mat >= 220 else (0.0 if sacc_mat <= -220 else 0.5)
 
-                # Keep Arena lightweight & zero-interference: record exact multi-engine Elo without
-                # burning extra CPU cores on noisy 35ms oracle harvesting.
+                # Zero-overhead dFB Sleep-Replay Harvest: persist evaluated sparring games vs >= 2200 Elo
+                # engines so Gen N+1 automatically trains on Saccadion's exact real-game blind spots!
                 new_recs: List[np.ndarray] = []
+                if spec.elo >= 2200 and len(pgn_moves_san) >= 16:
+                    try:
+                        dfb_pgn_path = self.harvest_path.parent.parent / "dfb_sparring_harvest.pgn"
+                        w_name = "Saccadion" if sacc_is_white else spec.name
+                        b_name = spec.name if sacc_is_white else "Saccadion"
+                        if score == 0.5:
+                            pgn_res = "1/2-1/2"
+                        elif (score == 1.0) == sacc_is_white:
+                            pgn_res = "1-0"
+                        else:
+                            pgn_res = "0-1"
+                        toks_pgn: List[str] = []
+                        for idx_m, (san_s, ev_w) in enumerate(pgn_moves_san):
+                            if idx_m % 2 == 0:
+                                toks_pgn.append(f"{idx_m // 2 + 1}.")
+                            toks_pgn.append(san_s)
+                            if ev_w is not None:
+                                toks_pgn.append(f"{{[%eval {ev_w:.2f}]}}")
+                        toks_pgn.append(pgn_res)
+                        pgn_block = (
+                            f'[Event "Saccadion-dFB-Sparring"]\n'
+                            f'[White "{w_name}"]\n[Black "{b_name}"]\n[Result "{pgn_res}"]\n\n'
+                            + " ".join(toks_pgn)
+                            + "\n\n"
+                        )
+                        with self._lock:
+                            with open(dfb_pgn_path, "a", encoding="utf-8") as dfb_f:
+                                dfb_f.write(pgn_block)
+                            self._status.harvested_positions += len(pgn_moves_san)
+                    except Exception:
+                        pass
 
                 res_txt = "WIN" if score == 1.0 else ("LOSS" if score == 0.0 else "DRAW")
                 with self._lock:

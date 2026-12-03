@@ -46,10 +46,12 @@ pub fn game_to_sacc_records(game: &ParsedGame) -> Vec<SaccRecord> {
     }
 
     // Pass 2: Build rich 128-byte SaccRecords peeking +2, +6, +12, +20 plies ahead
-    // Surgical Data Hygiene (Saccadion-10.2):
+    // Surgical Biological Data Hygiene (Saccadion-12.0 Calyx-8 + PPL1/PAM):
     // 1) If the game carries engine evaluations, drop un-evaluated opening book plies so dead-equal
     //    book positions are NEVER poisoned with +/-600 cp final game-outcome labels!
-    // 2) Downsample dead mop-up positions (|eval| > 600 cp) by 4x to focus on the battleground.
+    // 2) NEVER drop rare ecological regimes (Calyx buckets 0=PawnKing, 1=Minor, 2=Rook, 5=Sacrifice),
+    //    PPL1 Horizon Traps (|eval - material| >= 220 cp), or PAM Positional Grinds (|mat| <= 100 && |eval| >= 180)!
+    // 3) Downsample routine middlegame mop-up positions (|eval| > 600 cp in buckets 6/7) by 4x.
     let game_has_any_eval = game.moves.iter().any(|&(_, ev)| ev.is_some());
     let mut records = Vec::with_capacity(n_moves);
     for ply in 0..n_moves {
@@ -57,10 +59,16 @@ pub fn game_to_sacc_records(game: &ParsedGame) -> Vec<SaccRecord> {
         if game_has_any_eval && !has_engine_eval {
             continue;
         }
-        if has_engine_eval && evals_stm[ply].abs() > 600.0 && (ply % 4 != 0) {
+        let p = &positions[ply];
+        let calyx_b = p.calyx_regime_bucket();
+        let mat_stm = p.material_balance_stm() as f32;
+        let ev_stm = evals_stm[ply];
+        let is_rare_calyx = calyx_b == 0 || calyx_b == 1 || calyx_b == 2 || calyx_b == 5;
+        let is_ppl1_trap = has_engine_eval && (ev_stm - mat_stm).abs() >= 220.0;
+        let is_pam_grind = has_engine_eval && mat_stm.abs() <= 100.0 && ev_stm.abs() >= 180.0;
+        if has_engine_eval && ev_stm.abs() > 600.0 && !is_rare_calyx && !is_ppl1_trap && (ply % 4 != 0) {
             continue;
         }
-        let p = &positions[ply];
         let stm = stm_colors[ply];
         let (board_nibbles, meta_flags) = SaccRecord::pack_board(p);
 
@@ -104,13 +112,12 @@ pub fn game_to_sacc_records(game: &ParsedGame) -> Vec<SaccRecord> {
             lh_raw[12].max(lh_raw[13]),       // passer_urgency
         ];
 
-        // Tactical volatility: swing between current eval and +4 ply eval (trains PFL2!)
-        let fut_eval = if ply + 4 < n_moves {
-            evals_stm[ply + 4]
-        } else {
-            evals_stm[ply]
-        };
-        let volatility = ((fut_eval - evals_stm[ply]).abs() / 300.0).clamp(0.0, 1.0);
+        // Tactical volatility: max horizon swing across +2/+4 plies + material-eval trap delta (trains PFL2 & PPL1!)
+        let fut2 = if ply + 2 < n_moves { evals_stm[ply + 2] } else { ev_stm };
+        let fut4 = if ply + 4 < n_moves { evals_stm[ply + 4] } else { fut2 };
+        let horizon_swing = (fut2 - ev_stm).abs().max((fut4 - ev_stm).abs());
+        let trap_boost = if is_ppl1_trap { 90.0 } else if is_pam_grind { 40.0 } else { 0.0 };
+        let volatility = ((horizon_swing + trap_boost) / 300.0).clamp(0.0, 1.0);
         let mlh = ((n_moves - ply) as f32 / 120.0).clamp(0.0, 1.0);
         let (threat_mask_stm, threat_mask_opp) = extract_threat_masks(p);
 

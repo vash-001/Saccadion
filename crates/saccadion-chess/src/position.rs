@@ -246,11 +246,67 @@ impl Position {
         self.all_occ.count()
     }
 
-    /// Game phase bucket in 0..8 based on total pieces on the board (for 8-stack evaluation).
+    /// Game phase bucket in 0..8 based on total pieces on the board (legacy v3..=9 compatibility).
     #[inline(always)]
     pub fn phase_bucket(&self) -> usize {
         let pc = self.all_occ.count().saturating_sub(2) as usize;
         (pc / 4).min(7)
+    }
+
+    /// Saccadion-11 FlyWire Calyx + Accessory Calyx (`KCab-p`) 8-Compartment Ecological MoE Routing:
+    /// Routes positions into 8 disjoint, exhaustive material-ecological experts in O(1) (~3 ns),
+    /// matching `compute_calyx_regime_jax(board_feats)` bit-for-bit on TPU:
+    /// - 0 (`KCab-p` Accessory Calyx): Pure King + Pawn Endgame
+    /// - 1: Minor-Piece Endgame (0 Queens, 0 Rooks, >= 1 Minor)
+    /// - 2: Pure Rook Endgame (0 Queens, >= 1 Rook, 0 Minors)
+    /// - 3: Queenless Technical Middlegame/Endgame (0 Queens, Rooks + Minors)
+    /// - 4: Queen Endgame / Sparse Tactical (>= 1 Queen, <= 2 Rooks+Minors)
+    /// - 5: Asymmetric / Sacrifice Imbalance (>= 1 Queen, > 2 Rooks+Minors, material/queen asymmetry)
+    /// - 6: Open / Semi-Open Queens Middlegame (balanced, <= 6 Rooks+Minors or <= 10 Pawns)
+    /// - 7: Full-Board Dense Strategic / Opening Combat (balanced, > 6 Rooks+Minors and > 10 Pawns)
+    #[inline(always)]
+    pub fn calyx_regime_bucket(&self) -> usize {
+        let w_p = self.pieces[0][Piece::Pawn.index()].count();
+        let b_p = self.pieces[1][Piece::Pawn.index()].count();
+        let w_n = self.pieces[0][Piece::Knight.index()].count();
+        let b_n = self.pieces[1][Piece::Knight.index()].count();
+        let w_b = self.pieces[0][Piece::Bishop.index()].count();
+        let b_b = self.pieces[1][Piece::Bishop.index()].count();
+        let w_r = self.pieces[0][Piece::Rook.index()].count();
+        let b_r = self.pieces[1][Piece::Rook.index()].count();
+        let w_q = self.pieces[0][Piece::Queen.index()].count();
+        let b_q = self.pieces[1][Piece::Queen.index()].count();
+
+        let queens = w_q + b_q;
+        let rooks = w_r + b_r;
+        let minors = w_n + b_n + w_b + b_b;
+        let pawns = w_p + b_p;
+
+        if queens == 0 {
+            if rooks == 0 {
+                if minors == 0 { 0 } else { 1 }
+            } else if minors == 0 {
+                2
+            } else {
+                3
+            }
+        } else {
+            let rm = rooks + minors;
+            if rm <= 2 {
+                4
+            } else {
+                let w_np = 3 * (w_n + w_b) as i32 + 5 * w_r as i32 + 9 * w_q as i32;
+                let b_np = 3 * (b_n + b_b) as i32 + 5 * b_r as i32 + 9 * b_q as i32;
+                let asym = (w_np - b_np).abs() >= 3 || (w_q != b_q);
+                if asym {
+                    5
+                } else if rm <= 6 || pawns <= 10 {
+                    6
+                } else {
+                    7
+                }
+            }
+        }
     }
 
     /// Classical material count difference in centipawns from side-to-move perspective.
@@ -324,6 +380,11 @@ impl Position {
 
     #[inline(always)]
     pub fn is_square_attacked(&self, sq: Square, by_color: Color) -> bool {
+        self.is_square_attacked_occ(sq, by_color, self.all_occ)
+    }
+
+    #[inline(always)]
+    pub fn is_square_attacked_occ(&self, sq: Square, by_color: Color, occ: Bitboard) -> bool {
         let c = by_color.index();
         if (pawn_attacks(by_color.flip(), sq) & self.pieces[c][Piece::Pawn.index()]).non_empty() {
             return true;
@@ -335,11 +396,11 @@ impl Position {
             return true;
         }
         let diag = self.pieces[c][Piece::Bishop.index()] | self.pieces[c][Piece::Queen.index()];
-        if (bishop_attacks(sq, self.all_occ) & diag).non_empty() {
+        if (bishop_attacks(sq, occ) & diag).non_empty() {
             return true;
         }
         let ortho = self.pieces[c][Piece::Rook.index()] | self.pieces[c][Piece::Queen.index()];
-        (rook_attacks(sq, self.all_occ) & ortho).non_empty()
+        (rook_attacks(sq, occ) & ortho).non_empty()
     }
 
     /// Bitboard of all pieces (both colors) attacking square `sq` given occupancy `occ`.

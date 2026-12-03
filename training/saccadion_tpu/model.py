@@ -23,6 +23,7 @@ from .config import (
     GF_H2,
     GRAPH_EDGE_TYPES,
     HALFKA_DIM,
+    LC4_LOOMING_DIM,
     NUM_CAUSAL_CONCEPTS,
     OPTIC_LAYERS,
     PLASTIC_RANK,
@@ -30,6 +31,78 @@ from .config import (
     build_flyhash_claws,
     init_sez_innate_weights,
 )
+
+
+def compute_calyx_regime_jax(board_feats: jnp.ndarray) -> jnp.ndarray:
+    """Saccadion-11 FlyWire Calyx + Accessory Calyx (KCab-p) 8-Compartment Ecological MoE Routing.
+
+    Bit-exact with Rust `Position::calyx_regime_bucket()` on every chess position!
+    `board_feats`: [B, 64, 48] float32 (planes 0..5 = STM P,N,B,R,Q,K; 6..11 = Opp P,N,B,R,Q,K).
+    """
+    p_bin = (board_feats[:, :, :12] > 0.5).astype(jnp.int32)
+    cnt = jnp.sum(p_bin, axis=1)  # [B, 12]
+    stm_p, stm_n, stm_b, stm_r, stm_q = cnt[:, 0], cnt[:, 1], cnt[:, 2], cnt[:, 3], cnt[:, 4]
+    opp_p, opp_n, opp_b, opp_r, opp_q = cnt[:, 6], cnt[:, 7], cnt[:, 8], cnt[:, 9], cnt[:, 10]
+
+    queens = stm_q + opp_q
+    rooks = stm_r + opp_r
+    minors = stm_n + opp_n + stm_b + opp_b
+    pawns = stm_p + opp_p
+    rm = rooks + minors
+
+    stm_np = 3 * (stm_n + stm_b) + 5 * stm_r + 9 * stm_q
+    opp_np = 3 * (opp_n + opp_b) + 5 * opp_r + 9 * opp_q
+    asym = (jnp.abs(stm_np - opp_np) >= 3) | (stm_q != opp_q)
+
+    b_no_q = jnp.where(
+        rooks == 0,
+        jnp.where(minors == 0, 0, 1),
+        jnp.where(minors == 0, 2, 3),
+    )
+    b_with_q = jnp.where(
+        rm <= 2,
+        4,
+        jnp.where(asym, 5, jnp.where((rm <= 6) | (pawns <= 10), 6, 7)),
+    )
+    return jnp.where(queens == 0, b_no_q, b_with_q).astype(jnp.int32)
+
+
+def extract_lc4_looming_12_jax(board_feats: jnp.ndarray) -> jnp.ndarray:
+    """Saccadion-11 Direct LC4 (104) + LPLC2 (210) -> DNp01 Giant Fiber 12-Dim Looming Synapse.
+
+    Bit-exact with Rust `extract_lc4_looming_12(pos)` directly from `board_feats [B, 64, 48]`!
+    """
+    stm_p = (board_feats[:, :, 0] > 0.5).astype(jnp.float32)
+    opp_p = (board_feats[:, :, 6] > 0.5).astype(jnp.float32)
+    stm_min = ((board_feats[:, :, 1] > 0.5) | (board_feats[:, :, 2] > 0.5)).astype(jnp.float32)
+    opp_min = ((board_feats[:, :, 7] > 0.5) | (board_feats[:, :, 8] > 0.5)).astype(jnp.float32)
+    stm_maj = ((board_feats[:, :, 3] > 0.5) | (board_feats[:, :, 4] > 0.5)).astype(jnp.float32)
+    opp_maj = ((board_feats[:, :, 9] > 0.5) | (board_feats[:, :, 10] > 0.5)).astype(jnp.float32)
+    stm_b_cnt = jnp.sum((board_feats[:, :, 2] > 0.5).astype(jnp.float32), axis=1)
+    opp_b_cnt = jnp.sum((board_feats[:, :, 8] > 0.5).astype(jnp.float32), axis=1)
+
+    stm_atk = (board_feats[:, :, 36] > 0.5).astype(jnp.float32)
+    opp_atk = (board_feats[:, :, 37] > 0.5).astype(jnp.float32)
+    stm_kr = (board_feats[:, :, 39] > 0.5).astype(jnp.float32)
+    opp_kr = (board_feats[:, :, 40] > 0.5).astype(jnp.float32)
+
+    sq_idx = jnp.arange(64, dtype=jnp.int32)
+    stm_adv_m = ((sq_idx >= 40) & (sq_idx < 56)).astype(jnp.float32)[None, :]
+    opp_adv_m = ((sq_idx >= 8) & (sq_idx < 24)).astype(jnp.float32)[None, :]
+
+    f0 = jnp.minimum(jnp.sum(stm_p * opp_atk * (1.0 - stm_atk), axis=1) / 4.0, 1.0)
+    f1 = jnp.minimum(jnp.sum(opp_p * stm_atk * (1.0 - opp_atk), axis=1) / 4.0, 1.0)
+    f2 = jnp.minimum(jnp.sum(stm_min * opp_atk * (1.0 - stm_atk), axis=1) / 2.0, 1.0)
+    f3 = jnp.minimum(jnp.sum(opp_min * stm_atk * (1.0 - opp_atk), axis=1) / 2.0, 1.0)
+    f4 = jnp.minimum(jnp.sum(stm_maj * opp_atk, axis=1) / 2.0, 1.0)
+    f5 = jnp.minimum(jnp.sum(opp_maj * stm_atk, axis=1) / 2.0, 1.0)
+    f6 = jnp.minimum(jnp.sum(stm_kr * opp_atk, axis=1) / 8.0, 1.0)
+    f7 = jnp.minimum(jnp.sum(opp_kr * stm_atk, axis=1) / 8.0, 1.0)
+    f8 = (stm_b_cnt >= 2.0).astype(jnp.float32)
+    f9 = (opp_b_cnt >= 2.0).astype(jnp.float32)
+    f10 = jnp.minimum(jnp.sum(stm_p * stm_adv_m, axis=1) / 3.0, 1.0)
+    f11 = jnp.minimum(jnp.sum(opp_p * opp_adv_m, axis=1) / 3.0, 1.0)
+    return jnp.stack([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11], axis=-1)
 
 
 def ste_quantize(w: jnp.ndarray, bits: int = 8, enabled: bool = False) -> jnp.ndarray:
@@ -178,6 +251,8 @@ def init_saccadion_params(cfg: SaccadionConfig, seed: int = 42) -> Dict[str, jnp
         "a_gf_l2_b": jnp.full((stacks, GF_H2), 0.20, dtype=jnp.float32),
         "a_gf_out_w": u((stacks, GF_H2), float((1.0 / GF_H2) ** 0.5 * 0.25)),
         "a_gf_out_b": jnp.zeros((stacks,), dtype=jnp.float32),
+        # Saccadion-11 LC4/LPLC2 -> DNp01 Direct Looming-Threat Synapse (v10!)
+        "a_gf_looming_w": u((stacks, GF_H1, LC4_LOOMING_DIM), 0.08),
         # Training-only AOTU -> LAL -> SMP 16-Causal-Concept Effectome Head (zero Rust latency!)
         "aux_causal_w": u((NUM_CAUSAL_CONCEPTS, d + cx), s_d),
         "aux_causal_b": jnp.full((NUM_CAUSAL_CONCEPTS,), -0.5, dtype=jnp.float32),
@@ -219,10 +294,13 @@ def forward_stream_a(
     kc_drop_rate: float = 0.0,
     sparse_drop_rate: float = 0.0,
     gf_drop_rate: float = 0.0,
+    board_feats: jnp.ndarray | None = None,
 ) -> Dict[str, jnp.ndarray]:
     """Batched Stream A forward pass on TPU matching `crates/saccadion-nn/src/stream_a.rs`."""
     ab_dim, gamma_dim, _ = cfg.lobe_dims_per_hemi()
     half_mbon = cfg.mbon_dim // 2
+    if board_feats is not None:
+        phase_bucket = compute_calyx_regime_jax(board_feats)
 
     # 1. Isolated Bilateral Feature Accumulation + SEZ Innate Survival Valence (padded -1 masked out)
     # Optional Sparse HalfKA Feature Dropout during training ONLY prevents 13.9M-param table memorization!
@@ -289,7 +367,12 @@ def forward_stream_a(
     if "a_gf_l1_w" in params:
         l1_w = ste_quantize(params["a_gf_l1_w"], bits=8, enabled=qat)[phase_bucket]  # [B, 32, ab_dim]
         l1_b = params["a_gf_l1_b"][phase_bucket]                                     # [B, 32]
-        h1 = jnp.clip(jnp.einsum("bha,ba->bh", l1_w, gf_feat) + l1_b, 0.0, 1.0)
+        h1_pre = jnp.einsum("bha,ba->bh", l1_w, gf_feat) + l1_b
+        if board_feats is not None and "a_gf_looming_w" in params:
+            lc4_loom = extract_lc4_looming_12_jax(board_feats)
+            loom_w = params["a_gf_looming_w"][phase_bucket]  # [B, 32, 12]
+            h1_pre = h1_pre + jnp.einsum("bhl,bl->bh", loom_w, lc4_loom)
+        h1 = jnp.clip(h1_pre, 0.0, 1.0)
         l2_w = params["a_gf_l2_w"][phase_bucket]                                     # [B, 32, 32]
         l2_b = params["a_gf_l2_b"][phase_bucket]                                     # [B, 32]
         h2 = jnp.clip(jnp.einsum("bkh,bh->bk", l2_w, h1) + l2_b, 0.0, 1.0)
