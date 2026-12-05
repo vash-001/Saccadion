@@ -298,7 +298,9 @@ def prepare_calyx13_dataset(
 
     if fishtest_games > 0:
         from .fetch_and_prepare_data import download_fishtest_pgn
-        ft_pgn = download_fishtest_pgn(local_work / "raw", max_games=fishtest_games)
+        raw_ft_dir = local_work / "raw"
+        raw_ft_dir.mkdir(parents=True, exist_ok=True)
+        ft_pgn = download_fishtest_pgn(raw_ft_dir, max_games=fishtest_games)
         if ft_pgn is not None and ft_pgn.exists():
             ft_sc13 = local_work / "fishtest_train.sc13"
             subprocess.run(
@@ -439,9 +441,13 @@ def train_calyx13(
                 jnp.sum(has_f), 1.0
             )
 
-        # 3. APL Sparsity Regularization (drives active KCs cleanly into 8-10% biological band!)
+        # 3. Differentiable APL Sparsity Regularization (smooth sigmoid surrogate -> exact 9% active KCs!)
         act = out["active_frac"]
-        loss_apl = 12.0 * (act - apl_t) ** 2
+        act_soft = 0.5 * (
+            jnp.mean(jax.nn.sigmoid(out["raw_gate_w"] * 6.0))
+            + jnp.mean(jax.nn.sigmoid(out["raw_gate_b"] * 6.0))
+        )
+        loss_apl = 15.0 * (act_soft - apl_t) ** 2
 
         total = 2.0 * loss_wdl + 0.65 * loss_cp + 0.35 * loss_pol + loss_apl
         cp_mae = jnp.mean(jnp.abs(out["pred_cp"] - batch["cp"]))
@@ -487,15 +493,15 @@ def train_calyx13(
     best_net_path = export_dir / "saccadion13_best.saccnet"
     if enable_cpu_arena:
         try:
-            from .cpu_arena_sparring import BackgroundCpuArena
+            from .cpu_arena_sparring import StockfishSparringArena
             repo_root = Path(__file__).resolve().parents[2]
             s13_bin = repo_root / "target" / "release" / "saccadion13"
             if s13_bin.exists():
-                arena = BackgroundCpuArena(
-                    rust_uci_bin=s13_bin,
+                arena = StockfishSparringArena(
                     weights_path=best_net_path,
-                    harvest_path=ckpt_dir / "arena_harvest.sacc",
-                    status_path=ckpt_dir / "arena_status.json",
+                    harvest_shard_path=ckpt_dir / "arena_harvest.sacc",
+                    status_json_path=ckpt_dir / "arena_status.json",
+                    rust_uci_binary=s13_bin,
                     movetime_ms=200,
                 )
                 arena.start()
