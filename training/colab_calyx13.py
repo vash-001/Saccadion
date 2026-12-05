@@ -101,7 +101,7 @@ def main() -> None:
             _run(["git", "pull", "--ff-only"], cwd=work_root)
         _run([sys.executable, "-m", "pip", "install", "-q", "optax", "python-chess", "zstandard"])
 
-    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx13_v1")
+    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx13_v2")
 
     train_pkg_root = str(work_root / "training")
     if train_pkg_root not in sys.path:

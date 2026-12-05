@@ -64,9 +64,89 @@ fn policy_sq_idx(stm: Color, mirror: bool, pc: Piece, sq: Square) -> u16 {
     (pc.index() * 64 + rel.index()) as u16
 }
 
+#[inline]
+pub fn is_valid_standard_position(pos: &Position) -> bool {
+    let wk = pos.piece_bb(Color::White, Piece::King);
+    let bk = pos.piece_bb(Color::Black, Piece::King);
+    if wk.count() != 1 || bk.count() != 1 {
+        return false;
+    }
+    if pos.total_piece_count() > 32 {
+        return false;
+    }
+    let wp = pos.piece_bb(Color::White, Piece::Pawn);
+    let bp = pos.piece_bb(Color::Black, Piece::Pawn);
+    if wp.count() > 8 || bp.count() > 8 {
+        return false;
+    }
+    // No pawns on rank 1 or rank 8
+    const RANK_1_8: u64 = 0xFF00_0000_0000_00FF;
+    if ((wp.0 | bp.0) & RANK_1_8) != 0 {
+        return false;
+    }
+    // Reject impossible analysis-board multi-queen/multi-piece junk that could overflow MoveList
+    if pos.piece_bb(Color::White, Piece::Queen).count() > 2
+        || pos.piece_bb(Color::Black, Piece::Queen).count() > 2
+    {
+        return false;
+    }
+    if let Some(ep) = pos.ep_square {
+        let ok_rank = match pos.side_to_move {
+            Color::White => ep.rank() == 5,
+            Color::Black => ep.rank() == 2,
+        };
+        if !ok_rank {
+            return false;
+        }
+    }
+    // Opponent king cannot already be in check
+    let opp = pos.side_to_move.flip();
+    let opp_ksq = pos.king_square(opp);
+    if pos.is_square_attacked(opp_ksq, pos.side_to_move) {
+        return false;
+    }
+    true
+}
+
+/// Zero-allocation UCI move matcher against an already-generated `MoveList`.
+#[inline]
+pub fn match_uci_in_list(legal: &MoveList, uci: &str) -> Option<Move> {
+    let b = uci.as_bytes();
+    if b.len() < 4 || b.len() > 5 {
+        return None;
+    }
+    if !(b'a'..=b'h').contains(&b[0])
+        || !(b'1'..=b'8').contains(&b[1])
+        || !(b'a'..=b'h').contains(&b[2])
+        || !(b'1'..=b'8').contains(&b[3])
+    {
+        return None;
+    }
+    let from = Square::from_file_rank(b[0] - b'a', b[1] - b'1');
+    let to = Square::from_file_rank(b[2] - b'a', b[3] - b'1');
+    let promo = if b.len() == 5 {
+        match b[4] {
+            b'q' | b'Q' => Some(Piece::Queen),
+            b'r' | b'R' => Some(Piece::Rook),
+            b'b' | b'B' => Some(Piece::Bishop),
+            b'n' | b'N' => Some(Piece::Knight),
+            _ => return None,
+        }
+    } else {
+        None
+    };
+    for &mv in legal.as_slice() {
+        if mv.from_sq() == from && mv.to_sq() == to && mv.promotion_piece() == promo {
+            return Some(mv);
+        }
+    }
+    None
+}
+
 impl CalyxRecord {
-    pub fn from_position(
+    pub fn from_position_with_legal(
         pos: &Position,
+        legal: &MoveList,
         eval_cp_stm: f32,
         outcome_stm_opt: Option<f32>,
         best_mv: Option<Move>,
@@ -127,9 +207,6 @@ impl CalyxRecord {
         // Sample up to 3 distinct legal alternative moves for fast policy contrast on TPU
         let mut neg_from_idx = [0xFFFFu16; 3];
         let mut neg_to_idx = [0xFFFFu16; 3];
-        let mut pos_mut = pos.clone();
-        let mut legal = MoveList::new();
-        generate_legal(&mut pos_mut, &mut legal);
         let n_leg = legal.len();
         if n_leg > 1 {
             let mut filled = 0usize;
@@ -189,6 +266,30 @@ impl CalyxRecord {
             neg_from_idx,
             neg_to_idx,
         }
+    }
+
+    pub fn from_position(
+        pos: &Position,
+        eval_cp_stm: f32,
+        outcome_stm_opt: Option<f32>,
+        best_mv: Option<Move>,
+        depth: u8,
+        is_lichess_deep: bool,
+        rng_state: &mut u64,
+    ) -> Self {
+        let mut pos_mut = pos.clone();
+        let mut legal = MoveList::new();
+        generate_legal(&mut pos_mut, &mut legal);
+        Self::from_position_with_legal(
+            pos,
+            &legal,
+            eval_cp_stm,
+            outcome_stm_opt,
+            best_mv,
+            depth,
+            is_lichess_deep,
+            rng_state,
+        )
     }
 
     pub fn to_bytes(&self) -> [u8; CALYX13_RECORD_BYTES] {

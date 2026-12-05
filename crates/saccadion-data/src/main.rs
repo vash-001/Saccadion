@@ -7,10 +7,10 @@ use saccadion_chess::features::{
 };
 use saccadion_chess::movegen::generate_legal;
 use saccadion_chess::position::Position;
-use saccadion_chess::types::{Color, Move, MoveList};
+use saccadion_chess::types::{Color, MoveList};
 use saccadion_data::calyx_pack::{
-    read_calyx13_shard_raw, write_calyx13_shard, CalyxRecord, CALYX13_RECORD_BYTES,
-    CALYX13_SHARD_MAGIC,
+    is_valid_standard_position, match_uci_in_list, read_calyx13_shard_raw, write_calyx13_shard,
+    CalyxRecord, CALYX13_RECORD_BYTES, CALYX13_SHARD_MAGIC,
 };
 use saccadion_data::format::{read_sacc_shard, write_sacc_shard, SaccRecord};
 use saccadion_data::pgn::parse_pgn_text;
@@ -369,101 +369,222 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
     );
 }
 
-fn parse_uci_move_fast(pos: &mut Position, uci: &str) -> Option<Move> {
-    let mut list = MoveList::new();
-    generate_legal(pos, &mut list);
-    for &mv in list.as_slice() {
-        if mv.to_uci() == uci {
-            return Some(mv);
-        }
-    }
-    None
-}
-
 fn run_pack_calyx_tsv(input: &Path, output: &Path) {
     let t0 = Instant::now();
-    let f = File::open(input).expect("open tsv");
-    let reader = BufReader::with_capacity(1 << 20, f);
-    let mut recs: Vec<CalyxRecord> = Vec::with_capacity(262_144);
-    let mut rng_s: u64 = 0x5ACC_1313_0000_0001;
-    let mut calyx_counts = [0usize; 8];
-
-    for line in reader.lines().map_while(Result::ok) {
-        let mut parts = line.split('\t');
-        let Some(fen) = parts.next() else { continue };
-        let Some(cp_s) = parts.next() else { continue };
-        let best_uci = parts.next().unwrap_or("");
-        let depth: u8 = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(24);
-        let Ok(cp_val) = cp_s.parse::<f32>() else { continue };
-        let Ok(mut pos) = Position::from_fen(fen) else { continue };
-        let best_mv = if !best_uci.is_empty() {
-            parse_uci_move_fast(&mut pos, best_uci)
-        } else {
-            None
-        };
-        let rec = CalyxRecord::from_position(&pos, cp_val, None, best_mv, depth, true, &mut rng_s);
-        calyx_counts[rec.stack as usize & 7] += 1;
-        recs.push(rec);
+    // Warm up magic bitboards once on main thread before spawning worker threads!
+    {
+        let mut warm = Position::startpos();
+        let mut wl = MoveList::new();
+        generate_legal(&mut warm, &mut wl);
     }
 
-    write_calyx13_shard(output, &recs).expect("write sc13");
+    let f = File::open(input).expect("open tsv");
+    let mut reader = BufReader::with_capacity(4 << 20, f);
+    let out_f = File::create(output).expect("create sc13");
+    let mut w = BufWriter::with_capacity(4 << 20, out_f);
+    // Write placeholder 16-byte header, patch exact count at end!
+    w.write_all(&CALYX13_SHARD_MAGIC).expect("magic");
+    w.write_all(&1u32.to_le_bytes()).expect("ver");
+    w.write_all(&0u32.to_le_bytes()).expect("cnt_placeholder");
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4);
+    const BATCH_LINES: usize = 65_536;
+    let mut lines_buf: Vec<String> = Vec::with_capacity(BATCH_LINES);
+    let mut total_kept: usize = 0;
+    let mut total_skipped: usize = 0;
+    let mut calyx_counts = [0usize; 8];
+    let mut chunk_id: u64 = 0;
+
+    loop {
+        lines_buf.clear();
+        for _ in 0..BATCH_LINES {
+            let mut s = String::new();
+            match reader.read_line(&mut s) {
+                Ok(0) => break,
+                Ok(_) => lines_buf.push(s),
+                Err(_) => break,
+            }
+        }
+        if lines_buf.is_empty() {
+            break;
+        }
+        chunk_id += 1;
+        let len = lines_buf.len();
+        let t_cnt = n_threads.min(len);
+        let per_t = (len + t_cnt - 1) / t_cnt;
+
+        let results: Vec<(Vec<[u8; CALYX13_RECORD_BYTES]>, usize, [usize; 8])> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(t_cnt);
+            for (tid, slice) in lines_buf.chunks(per_t.max(1)).enumerate() {
+                let seed = 0x5ACC_1313_0000_0001u64
+                    .wrapping_add(chunk_id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    .wrapping_add((tid as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                handles.push(scope.spawn(move || {
+                    let mut out_bytes: Vec<[u8; CALYX13_RECORD_BYTES]> = Vec::with_capacity(slice.len());
+                    let mut skipped = 0usize;
+                    let mut ccnt = [0usize; 8];
+                    let mut rng_s = seed;
+                    let mut legal = MoveList::new();
+                    for line in slice {
+                        let ln = line.trim_end_matches(&['\r', '\n'][..]);
+                        let mut parts = ln.split('\t');
+                        let Some(fen) = parts.next() else { skipped += 1; continue };
+                        let Some(cp_s) = parts.next() else { skipped += 1; continue };
+                        let best_uci = parts.next().unwrap_or("");
+                        let depth: u8 = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(24);
+                        let Ok(cp_val) = cp_s.parse::<f32>() else { skipped += 1; continue };
+                        if !cp_val.is_finite() { skipped += 1; continue; }
+                        let Ok(mut pos) = Position::from_fen(fen) else { skipped += 1; continue };
+                        if !is_valid_standard_position(&pos) { skipped += 1; continue; }
+                        legal.clear();
+                        generate_legal(&mut pos, &mut legal);
+                        if legal.is_empty() { skipped += 1; continue; }
+                        let best_mv = if !best_uci.is_empty() {
+                            match_uci_in_list(&legal, best_uci)
+                        } else {
+                            None
+                        };
+                        let rec = CalyxRecord::from_position_with_legal(
+                            &pos, &legal, cp_val, None, best_mv, depth, true, &mut rng_s,
+                        );
+                        ccnt[rec.stack as usize & 7] += 1;
+                        out_bytes.push(rec.to_bytes());
+                    }
+                    (out_bytes, skipped, ccnt)
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("worker")).collect()
+        });
+
+        for (out_bytes, sk, cc) in results {
+            total_skipped += sk;
+            for b in 0..8 {
+                calyx_counts[b] += cc[b];
+            }
+            if !out_bytes.is_empty() {
+                total_kept += out_bytes.len();
+                let raw = unsafe {
+                    std::slice::from_raw_parts(
+                        out_bytes.as_ptr() as *const u8,
+                        out_bytes.len() * CALYX13_RECORD_BYTES,
+                    )
+                };
+                w.write_all(raw).expect("write sc13 chunk");
+            }
+        }
+    }
+
+    w.flush().expect("flush sc13");
+    drop(w);
+    // Patch exact record count in header bytes [12..16]
+    let mut f_patch = fs::OpenOptions::new().write(true).open(output).expect("reopen sc13");
+    use std::io::Seek;
+    f_patch.seek(std::io::SeekFrom::Start(12)).expect("seek header");
+    f_patch.write_all(&(total_kept as u32).to_le_bytes()).expect("patch count");
+    f_patch.flush().expect("flush header");
+
     let dt = t0.elapsed().as_secs_f64();
+    let nf = (total_kept as f64).max(1.0);
     println!(
-        "Packed {} Lichess-Deep Calyx13 64B records ({:.1} MB) in {:.2}s ({:.0} pos/s) -> {}",
-        recs.len(),
-        (recs.len() * CALYX13_RECORD_BYTES) as f64 / (1024.0 * 1024.0),
+        "Rust ({} threads) packed {} Lichess-Deep 64B records (skipped {}, {:.1} MB) in {:.2}s ({:.0} pos/s) -> {}",
+        n_threads,
+        total_kept,
+        total_skipped,
+        (total_kept * CALYX13_RECORD_BYTES) as f64 / (1024.0 * 1024.0),
         dt,
-        recs.len() as f64 / dt.max(1e-6),
+        total_kept as f64 / dt.max(1e-6),
         output.display()
+    );
+    println!(
+        "  Calyx-8 Coverage: B0={:.1}% B1={:.1}% B2={:.1}% B3={:.1}% B4={:.1}% B5={:.1}% B6={:.1}% B7={:.1}%",
+        100.0 * calyx_counts[0] as f64 / nf,
+        100.0 * calyx_counts[1] as f64 / nf,
+        100.0 * calyx_counts[2] as f64 / nf,
+        100.0 * calyx_counts[3] as f64 / nf,
+        100.0 * calyx_counts[4] as f64 / nf,
+        100.0 * calyx_counts[5] as f64 / nf,
+        100.0 * calyx_counts[6] as f64 / nf,
+        100.0 * calyx_counts[7] as f64 / nf,
     );
 }
 
 fn run_pack_calyx_pgn(input: &Path, output: &Path, max_games: usize) {
     let t0 = Instant::now();
+    {
+        let mut warm = Position::startpos();
+        let mut wl = MoveList::new();
+        generate_legal(&mut warm, &mut wl);
+    }
     let pgn_text = fs::read_to_string(input).expect("read pgn");
     let games = parse_pgn_text(&pgn_text);
-    let mut recs: Vec<CalyxRecord> = Vec::with_capacity(games.len().min(max_games) * 80);
-    let mut rng_s: u64 = 0x5ACC_1313_0000_0002;
-    let mut calyx_counts = [0usize; 8];
+    let n_games = games.len().min(max_games);
+    let n_threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .min(n_games.max(1));
+    let per_t = (n_games + n_threads - 1) / n_threads;
 
-    for g in games.iter().take(max_games) {
-        let mut pos = match &g.start_fen {
-            Some(fen) => Position::from_fen(fen).unwrap_or_else(|_| Position::startpos()),
-            None => Position::startpos(),
-        };
-        let has_any_eval = g.moves.iter().any(|&(_, ev)| ev.is_some());
-        for (ply, &(mv, ev_opt)) in g.moves.iter().enumerate() {
-            if has_any_eval && ev_opt.is_none() {
-                pos.make_move(mv);
-                continue;
-            }
-            let ev_stm = ev_opt.unwrap_or_else(|| pos.material_balance_stm() as f32);
-            let st = pos.calyx_regime_bucket();
-            let is_rare = st == 0 || st == 1 || st == 2 || st == 5;
-            if ev_opt.is_some() && ev_stm.abs() > 650.0 && !is_rare && (ply % 4 != 0) {
-                pos.make_move(mv);
-                continue;
-            }
-            let out_stm = if pos.side_to_move == Color::White {
-                g.white_result
-            } else {
-                1.0 - g.white_result
-            };
-            let rec = CalyxRecord::from_position(&pos, ev_stm, Some(out_stm), Some(mv), 14, false, &mut rng_s);
-            calyx_counts[rec.stack as usize & 7] += 1;
-            recs.push(rec);
-            pos.make_move(mv);
+    let parts: Vec<Vec<CalyxRecord>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for (tid, gslice) in games[..n_games].chunks(per_t.max(1)).enumerate() {
+            handles.push(scope.spawn(move || {
+                let mut recs = Vec::with_capacity(gslice.len() * 72);
+                let mut rng_s = 0x5ACC_1313_0000_0002u64.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let mut legal = MoveList::new();
+                for g in gslice {
+                    let mut pos = match &g.start_fen {
+                        Some(fen) => Position::from_fen(fen).unwrap_or_else(|_| Position::startpos()),
+                        None => Position::startpos(),
+                    };
+                    let has_any_eval = g.moves.iter().any(|&(_, ev)| ev.is_some());
+                    for (ply, &(mv, ev_opt)) in g.moves.iter().enumerate() {
+                        if has_any_eval && ev_opt.is_none() {
+                            pos.make_move(mv);
+                            continue;
+                        }
+                        if !is_valid_standard_position(&pos) {
+                            break;
+                        }
+                        let ev_stm = ev_opt.unwrap_or_else(|| pos.material_balance_stm() as f32);
+                        let st = pos.calyx_regime_bucket();
+                        let is_rare = st == 0 || st == 1 || st == 2 || st == 5;
+                        if ev_opt.is_some() && ev_stm.abs() > 650.0 && !is_rare && (ply % 4 != 0) {
+                            pos.make_move(mv);
+                            continue;
+                        }
+                        let out_stm = if pos.side_to_move == Color::White {
+                            g.white_result
+                        } else {
+                            1.0 - g.white_result
+                        };
+                        legal.clear();
+                        generate_legal(&mut pos, &mut legal);
+                        if !legal.is_empty() {
+                            recs.push(CalyxRecord::from_position_with_legal(
+                                &pos, &legal, ev_stm, Some(out_stm), Some(mv), 14, false, &mut rng_s,
+                            ));
+                        }
+                        pos.make_move(mv);
+                    }
+                }
+                recs
+            }));
         }
-    }
+        handles.into_iter().map(|h| h.join().expect("pgn worker")).collect()
+    });
 
-    write_calyx13_shard(output, &recs).expect("write sc13");
+    let all_recs: Vec<CalyxRecord> = parts.into_iter().flatten().collect();
+    write_calyx13_shard(output, &all_recs).expect("write sc13");
     let dt = t0.elapsed().as_secs_f64();
     println!(
-        "Packed {} PGN Calyx13 64B records ({:.1} MB) in {:.2}s ({:.0} pos/s) -> {}",
-        recs.len(),
-        (recs.len() * CALYX13_RECORD_BYTES) as f64 / (1024.0 * 1024.0),
+        "Rust ({} threads) packed {} PGN Calyx13 64B records ({:.1} MB) in {:.2}s ({:.0} pos/s) -> {}",
+        n_threads,
+        all_recs.len(),
+        (all_recs.len() * CALYX13_RECORD_BYTES) as f64 / (1024.0 * 1024.0),
         dt,
-        recs.len() as f64 / dt.max(1e-6),
+        all_recs.len() as f64 / dt.max(1e-6),
         output.display()
     );
 }

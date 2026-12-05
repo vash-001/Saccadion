@@ -241,7 +241,9 @@ def prepare_calyx13_dataset(
     fishtest_games: int = 20_000,
     val_positions: int = 120_000,
 ) -> Tuple[Path, Path]:
-    """Builds `train.sc13` and strictly held-out `val.sc13` using Pure-Rust 64-byte `SC13PACK`."""
+    """Builds `train.sc13` and strictly held-out `val.sc13` on fast local SSD using 24-thread Rust `SC13PACK`."""
+    import shutil
+
     out_dir.mkdir(parents=True, exist_ok=True)
     train_sc13 = out_dir / "train.sc13"
     val_sc13 = out_dir / "val.sc13"
@@ -249,15 +251,24 @@ def prepare_calyx13_dataset(
         print(f"Using cached Calyx13 64B shards: {train_sc13} & {val_sc13}")
         return train_sc13, val_sc13
 
+    # Do ALL heavy temp TSV & Rust packing on local SSD (/tmp) instead of slow Google Drive FUSE!
+    local_work = Path("/tmp/sacc13_work") if Path("/tmp").exists() else (out_dir / "_tmp")
+    local_work.mkdir(parents=True, exist_ok=True)
+
     raw_shards: List[Path] = []
     if lichess_positions > 0:
-        tsv_all = out_dir / "lichess_deep.tsv"
-        if not tsv_all.exists():
-            stream_lichess_deep_eval_to_tsv(tsv_all, max_positions=lichess_positions + val_positions)
-        # Split strictly into held-out val TSV & train TSV (zero leakage!)
-        tsv_val = out_dir / "lichess_val.tsv"
-        tsv_tr = out_dir / "lichess_train.tsv"
-        with open(tsv_all, "r", encoding="utf-8") as src, \
+        drive_tsv = out_dir / "lichess_deep.tsv"
+        local_tsv = local_work / "lichess_deep.tsv"
+        if drive_tsv.exists() and drive_tsv.stat().st_size > 1_000_000:
+            print(f"Reusing existing Lichess Deep Eval TSV from Drive -> {drive_tsv}")
+            src_tsv = drive_tsv
+        else:
+            stream_lichess_deep_eval_to_tsv(local_tsv, max_positions=lichess_positions + val_positions)
+            src_tsv = local_tsv
+
+        tsv_val = local_work / "lichess_val.tsv"
+        tsv_tr = local_work / "lichess_train.tsv"
+        with open(src_tsv, "r", encoding="utf-8") as src, \
              open(tsv_val, "w", encoding="utf-8") as fv, \
              open(tsv_tr, "w", encoding="utf-8") as ft:
             for i, ln in enumerate(src):
@@ -265,18 +276,23 @@ def prepare_calyx13_dataset(
                     fv.write(ln)
                 else:
                     ft.write(ln)
-        subprocess.run([str(rust_packer), "pack-calyx-tsv", str(tsv_val), str(val_sc13)], check=True)
-        li_sc13 = out_dir / "lichess_train.sc13"
+
+        local_val_sc13 = local_work / "val.sc13"
+        li_sc13 = local_work / "lichess_train.sc13"
+        subprocess.run([str(rust_packer), "pack-calyx-tsv", str(tsv_val), str(local_val_sc13)], check=True)
         subprocess.run([str(rust_packer), "pack-calyx-tsv", str(tsv_tr), str(li_sc13)], check=True)
+        shutil.copy2(local_val_sc13, val_sc13)
         raw_shards.append(li_sc13)
-        for p in (tsv_all, tsv_val, tsv_tr):
+        for p in (local_tsv, tsv_val, tsv_tr, local_val_sc13):
             p.unlink(missing_ok=True)
+        if drive_tsv.exists():
+            drive_tsv.unlink(missing_ok=True)
 
     if fishtest_games > 0:
         from .fetch_and_prepare_data import download_fishtest_pgn
-        ft_pgn = download_fishtest_pgn(out_dir / "raw", max_games=fishtest_games)
+        ft_pgn = download_fishtest_pgn(local_work / "raw", max_games=fishtest_games)
         if ft_pgn is not None and ft_pgn.exists():
-            ft_sc13 = out_dir / "fishtest_train.sc13"
+            ft_sc13 = local_work / "fishtest_train.sc13"
             subprocess.run(
                 [str(rust_packer), "pack-calyx-pgn", str(ft_pgn), str(ft_sc13), "--max-games", str(fishtest_games)],
                 check=True,
@@ -284,8 +300,10 @@ def prepare_calyx13_dataset(
             raw_shards.append(ft_sc13)
 
     assert raw_shards, "No Calyx13 shards generated!"
-    subprocess.run([str(rust_packer), "shuffle-calyx", str(train_sc13), *[str(p) for p in raw_shards]], check=True)
-    for p in raw_shards:
+    local_train_sc13 = local_work / "train.sc13"
+    subprocess.run([str(rust_packer), "shuffle-calyx", str(local_train_sc13), *[str(p) for p in raw_shards]], check=True)
+    shutil.copy2(local_train_sc13, train_sc13)
+    for p in raw_shards + [local_train_sc13]:
         p.unlink(missing_ok=True)
     return train_sc13, val_sc13
 
