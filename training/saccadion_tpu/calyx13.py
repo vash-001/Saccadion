@@ -392,7 +392,9 @@ def export_calyx13_bytes(params: Dict[str, Any], cfg: Calyx13Config) -> bytes:
 
     ft_w = _np("ft_w")
     assert ft_w.shape == (HALFKA_DIM, n)
-    ft_scale = float(np.clip(np.max(np.abs(ft_w)) / 127.0, 1.0 / 256.0, 1.0))
+    # Use 99.98th-percentile scale (never let 1 outlier out of 12.6M weights crush INT8 precision!)
+    ft_clip = float(np.percentile(np.abs(ft_w), 99.98))
+    ft_scale = float(np.clip(ft_clip / 127.0, 1.0 / 256.0, 1.0))
     ft_q = np.clip(np.round(ft_w / ft_scale), -127.0, 127.0).astype(np.int8)
 
     thr = _np("thr")

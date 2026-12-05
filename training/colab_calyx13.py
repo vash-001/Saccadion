@@ -124,8 +124,8 @@ def main() -> None:
         val_positions=VAL_POSITIONS,
     )
 
-    ckpt_dir = persist_root / f"checkpoints_calyx13_stage2_{CALYX_TIER}"
-    export_dir = persist_root / f"exports_calyx13_stage2_{CALYX_TIER}"
+    ckpt_dir = persist_root / f"checkpoints_calyx15_v2_{CALYX_TIER}"
+    export_dir = persist_root / f"exports_calyx15_v2_{CALYX_TIER}"
     train_calyx13(
         cfg=cfg,
         train_sc13=train_sc13,

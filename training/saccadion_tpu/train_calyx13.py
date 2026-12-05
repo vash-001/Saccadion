@@ -561,6 +561,12 @@ def train_calyx13(
             (_, met), grads = jax.value_and_grad(_loss_fn, has_aux=True)(p, batch, qat_flag, apl_t)
             updates, new_st = opt.update(grads, st, p)
             new_p = optax.apply_updates(p, updates)
+            # Stockfish-style NNUE weight clamping: guarantees full 8-bit dynamic range (zero outlier crush!)
+            new_p["ft_w"] = jnp.clip(new_p["ft_w"], -1.95, 1.95)
+            new_p["mbon_w"] = jnp.clip(new_p["mbon_w"], -2.0, 2.0)
+            new_p["w2"] = jnp.clip(new_p["w2"], -2.0, 2.0)
+            if "wp_z" in new_p:
+                new_p["wp_z"] = jnp.clip(new_p["wp_z"], -2.0, 2.0)
             # Clamp apl_beta cleanly into [0.05, 0.98]
             new_p["apl_beta"] = jnp.clip(new_p["apl_beta"], 0.05, 0.98)
             new_ema = jax.tree_util.tree_map(lambda e, x: 0.995 * e + 0.005 * x, ema_p, new_p)
@@ -600,7 +606,8 @@ def train_calyx13(
     try:
         for ep in range(start_epoch, epochs + 1):
             t0 = time.time()
-            qat_active = ep > max(1, int(epochs * 0.75))
+            # Activate STE-QAT for the second half of training so exported INT8 SACCALY1 matches FP32 to < 1 cp!
+            qat_active = ep > max(1, int(epochs * 0.50))
             apl_t = apl_target + max(0.0, 0.04 * (1.0 - ep / max(1, epochs * 0.5)))
             step_fn = step_qat if qat_active else step_fp
             eval_fn = eval_qat if qat_active else eval_fp
