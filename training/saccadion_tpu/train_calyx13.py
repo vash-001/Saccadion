@@ -376,6 +376,7 @@ def train_calyx13(
     lr_adamw: float = 1.2e-3,
     apl_target: float = 0.09,
     enable_cpu_arena: bool = True,
+    arena_movetime_ms: int = 450,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Full JAX/TPU trainer for Saccadion 13 One-Calyx with STE-QAT tail & live Saccadion13 Arena."""
     import jax
@@ -597,7 +598,7 @@ def train_calyx13(
                     harvest_shard_path=ckpt_dir / "arena_harvest.sacc",
                     status_json_path=ckpt_dir / "arena_status.json",
                     rust_uci_binary=s13_bin,
-                    movetime_ms=200,
+                    movetime_ms=arena_movetime_ms,
                 )
                 arena.start()
         except Exception as exc:

@@ -16,7 +16,7 @@
 //! * **No allocations in the tree.** The per-ply PV table and the staged move buffers live in the
 //!   worker, so a node costs neither heap traffic nor a stack memset.
 
-use crate::calyx_tt::{score_from_tt, Bound, TtTable, MATE_SCORE, MATE_THRESHOLD};
+use crate::calyx_tt::{score_from_tt, Bound, TtTable, EVAL_NONE, MATE_SCORE, MATE_THRESHOLD};
 use crate::search::SearchResult;
 use saccadion_chess::movegen::{
     generate_legal, generate_legal_tactical, generate_pseudo_legal, generate_pseudo_quiets, is_legal_fast,
@@ -321,8 +321,12 @@ impl Worker {
     }
 
     /// Computes the policy latent of the node at `ply` (once per node, only where quiets are scored).
-    fn ensure_policy(&mut self, ply: usize) {
+    /// If the node skipped static eval via TT cache or `in_check`, computes `eval_calyx` lazily on demand!
+    fn ensure_policy(&mut self, pos: &Position, ply: usize) {
         if self.policy_weight != 0 && self.evals[ply].z_len == 0 {
+            if self.evals[ply].h_len == 0 {
+                let _ = self.eval_calyx(pos, ply);
+            }
             calyx_policy_prepare(&self.net, &mut self.evals[ply]);
         }
     }
@@ -566,7 +570,7 @@ impl Worker {
                     }
                 }
                 Stage::GenQuiets => {
-                    self.ensure_policy(ply);
+                    self.ensure_policy(pos, ply);
                     let mut qui = MoveList::new();
                     generate_pseudo_quiets(pos, &mut qui);
                     p.n_scored = 0;
@@ -640,8 +644,10 @@ impl Worker {
 
         let orig_alpha = alpha;
         let mut tt_move = Move::NULL;
+        let mut tt_static_eval = EVAL_NONE;
         if let Some(e) = self.tt.probe(pos.hash) {
             tt_move = e.mv;
+            tt_static_eval = e.static_eval;
             let v = score_from_tt(e.value, ply as i32);
             match e.bound {
                 Bound::Exact => return v,
@@ -652,10 +658,15 @@ impl Worker {
         }
 
         let in_check = pos.in_check();
+        let mut raw_static_eval = EVAL_NONE;
         let mut best_score = -INF;
         if !in_check {
-            let raw = self.eval_calyx(pos, ply);
-            best_score = self.corrected(pos, ply, raw);
+            raw_static_eval = if tt_static_eval != EVAL_NONE {
+                tt_static_eval
+            } else {
+                self.eval_calyx(pos, ply)
+            };
+            best_score = self.corrected(pos, ply, raw_static_eval);
             if best_score >= beta {
                 return best_score;
             }
@@ -729,7 +740,7 @@ impl Worker {
         } else {
             Bound::Exact
         };
-        self.tt.store(pos.hash, best_move, best_score, 0, bound, ply as i32);
+        self.tt.store(pos.hash, best_move, best_score, raw_static_eval, 0, bound, ply as i32);
         best_score
     }
 
@@ -785,12 +796,14 @@ impl Worker {
         // 1. Transposition table.
         let mut tt_move = Move::NULL;
         let mut tt_value = 0;
+        let mut tt_static_eval = EVAL_NONE;
         let mut tt_depth = -1;
         let mut tt_bound = Bound::None;
         if excluded.is_null() {
             if let Some(e) = self.tt.probe(pos.hash) {
                 tt_move = e.mv;
                 tt_value = score_from_tt(e.value, ply as i32);
+                tt_static_eval = e.static_eval;
                 tt_depth = e.depth;
                 tt_bound = e.bound;
                 if tt_depth >= depth && !is_pv {
@@ -804,10 +817,21 @@ impl Worker {
             }
         }
 
-        // 2. Static evaluation: the Calyx, plus what the search has learned about its own errors.
-        let raw_static_eval = self.eval_calyx(pos, ply);
-        let mut static_eval = self.corrected(pos, ply, raw_static_eval);
-        if tt_bound != Bound::None && tt_value.abs() < MATE_THRESHOLD - 256 {
+        // 2. Static evaluation: skip completely when in check, and reuse TT-cached static_eval
+        //    to avoid redundant neural forward passes on TT-revisited nodes!
+        let (raw_static_eval, mut static_eval) = if in_check {
+            self.evals[ply].h_len = 0;
+            self.evals[ply].z_len = 0;
+            (EVAL_NONE, -INF)
+        } else if tt_static_eval != EVAL_NONE {
+            self.evals[ply].h_len = 0;
+            self.evals[ply].z_len = 0;
+            (tt_static_eval, self.corrected(pos, ply, tt_static_eval))
+        } else {
+            let raw = self.eval_calyx(pos, ply);
+            (raw, self.corrected(pos, ply, raw))
+        };
+        if !in_check && tt_bound != Bound::None && tt_value.abs() < MATE_THRESHOLD - 256 {
             // A TT bound is a better estimate of the true value than the static eval.
             match tt_bound {
                 Bound::Exact => static_eval = tt_value,
@@ -817,7 +841,7 @@ impl Worker {
             }
         }
         self.static_evals[ply] = static_eval;
-        let improving = !in_check && ply >= 2 && static_eval > self.static_evals[ply - 2];
+        let improving = !in_check && ply >= 2 && self.static_evals[ply - 2] > -INF / 2 && static_eval > self.static_evals[ply - 2];
 
         // 3. Static cutoffs and selective search, all gated on the same static eval.
         if !is_pv && !in_check && excluded.is_null() {
@@ -954,7 +978,7 @@ impl Worker {
             if all.is_empty() {
                 return -MATE_SCORE + ply as i32;
             }
-            self.ensure_policy(ply);
+            self.ensure_policy(pos, ply);
             for (i, &mv) in all.as_slice().iter().enumerate() {
                 let score = if mv == tt_move {
                     TT_MOVE_SCORE
@@ -1149,7 +1173,7 @@ impl Worker {
             } else {
                 Bound::Exact
             };
-            self.tt.store(pos.hash, best_move, best_score, depth, bound, ply as i32);
+            self.tt.store(pos.hash, best_move, best_score, raw_static_eval, depth, bound, ply as i32);
         }
         best_score
     }

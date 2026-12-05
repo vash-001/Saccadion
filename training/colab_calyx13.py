@@ -35,6 +35,7 @@ SELFPLAY_GENERATIONS = 2         # Stage 3: Autonomous Pure-Rust 24-Thread Self-
 SELFPLAY_GAMES_PER_GEN = 1200    # 1,200 sharp Mikhail-Tal games (~100k Hard-Negative Top-3 Policy pos/gen!)
 SELFPLAY_NODES = 5000            # 5,000 nodes/move (~Depth 10-12 tactical self-play on 24 cores!)
 ENABLE_CPU_ARENA = True          # Live Multi-Engine Zero-Glitch Arena (Stockfish, Berserk, Weiss, FairySF)
+ARENA_MOVETIME_MS = int(os.environ.get("SACC_ARENA_MS", "500"))  # Deeper tournament Arena matches (500ms/move!)
 USE_GOOGLE_DRIVE = True
 # ======================================================================================
 
@@ -90,8 +91,9 @@ def main() -> None:
     work_root = Path("/content/Saccadion") if in_colab else Path.cwd()
 
     if in_colab and USE_GOOGLE_DRIVE:
-        from google.colab import drive
-        drive.mount("/content/drive")
+        if not Path("/content/drive/MyDrive").exists():
+            from google.colab import drive
+            drive.mount("/content/drive")
         persist_root = Path("/content/drive/MyDrive/Saccadion_TPU")
     else:
         persist_root = work_root / "tpu_runs"
@@ -105,7 +107,22 @@ def main() -> None:
         _run([sys.executable, "-m", "pip", "install", "-q", "optax", "python-chess", "zstandard"])
         subprocess.run(["apt-get", "install", "-y", "-qq", "zstd"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx16_v1")
+    # Auto-detect T4 GPU / CUDA vs TPU so T4 never OOMs and gets deeper Arena thinking time!
+    eff_batch = int(os.environ.get("SACC_BATCH_SIZE", str(BATCH_SIZE)))
+    eff_arena_ms = ARENA_MOVETIME_MS
+    try:
+        import jax
+        backend = jax.default_backend().lower()
+        if backend == "gpu":
+            eff_batch = min(eff_batch, 512)
+            eff_arena_ms = max(eff_arena_ms, 600)
+            print(f"[Hardware] Detected {backend.upper()} (T4/CUDA) -> batch={eff_batch}, arena_movetime={eff_arena_ms}ms")
+        else:
+            print(f"[Hardware] Detected {backend.upper()} -> batch={eff_batch}, arena_movetime={eff_arena_ms}ms")
+    except Exception:
+        pass
+
+    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx16_v2")
     sacc13_bin = work_root / "target" / "release" / "saccadion13"
 
     train_pkg_root = str(work_root / "training")
@@ -142,11 +159,12 @@ def main() -> None:
         ckpt_dir=ckpt_dir,
         export_dir=export_dir,
         epochs=EPOCHS,
-        batch_size=BATCH_SIZE,
+        batch_size=eff_batch,
         lr_muon=LR_MUON,
         lr_adamw=LR_ADAMW,
         apl_target=APL_TARGET,
         enable_cpu_arena=ENABLE_CPU_ARENA,
+        arena_movetime_ms=eff_arena_ms,
     )
 
     # Stage 3: Autonomous Pure-Rust 24-Thread Self-Play Evolution Loop (Gen 1 -> Gen N)!
@@ -176,11 +194,12 @@ def main() -> None:
                 ckpt_dir=ckpt_dir,
                 export_dir=export_dir,
                 epochs=EPOCHS + gen * 2,
-                batch_size=min(BATCH_SIZE, 512),
+                batch_size=min(eff_batch, 512),
                 lr_muon=LR_MUON * 0.25,
                 lr_adamw=LR_ADAMW * 0.25,
                 apl_target=APL_TARGET,
                 enable_cpu_arena=ENABLE_CPU_ARENA,
+                arena_movetime_ms=eff_arena_ms,
             )
 
     print("\nSaccadion 16 Finished! Download your SACCALY1 v2 weights from:")
