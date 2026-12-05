@@ -343,10 +343,30 @@ def train_calyx13(
 
     steps_per_epoch = max(1, len(train_mm) // batch_size)
     total_steps = steps_per_epoch * epochs
-    print(f"=== SACCADION 13 'ONE CALYX' (SACCALY1) TPU TRAINER ===")
+
+    # Print rich dataset composition telemetry (samples 200k records in < 0.1s)
+    sample_n = min(len(train_mm), 200_000)
+    samp = np.array(train_mm[:sample_n])
+    fl = samp["flags"]
+    st_arr = samp["stack"]
+    n_quiet = 100.0 * float(np.mean((fl & 1) != 0))
+    n_ppl1 = 100.0 * float(np.mean((fl & 2) != 0))
+    n_pam = 100.0 * float(np.mean((fl & 4) != 0))
+    n_lich = 100.0 * float(np.mean((fl & 8) != 0))
+    avg_d = float(np.mean(samp["depth"]))
+    c_pcts = [100.0 * float(np.mean(st_arr == b)) for b in range(8)]
+    print("=" * 100)
+    print(f"=== SACCADION 13.5 'ONE CALYX' (CYBER-TAL + SACCALY1) STAGE-2 TPU TRAINER ===")
     print(f"Config  : N={cfg.acc_dim}, M={cfg.mbon_dim}, H={cfg.h2_dim}, S={cfg.stacks}, R={cfg.policy_rank}")
-    print(f"Dataset : train={len(train_mm):,} pos | val={len(val_mm):,} pos (64B memmap streaming)")
-    print(f"Schedule: {epochs} epochs x {steps_per_epoch:,} steps/epoch (batch={batch_size}, total={total_steps:,})")
+    print(f"Dataset : train={len(train_mm):,} pos ({len(train_mm)*64/1e6:.1f} MB) | val={len(val_mm):,} pos | avgDepth={avg_d:.1f}")
+    print(f"Sources : Lichess-Deep={n_lich:.1f}% | Fishtest-DFRC={100.0-n_lich:.1f}% | Quiet={n_quiet:.1f}% | PPL1-Traps={n_ppl1:.1f}% | PAM-Grind={n_pam:.1f}%")
+    print(
+        f"Calyx-8 : B0(PawnK)={c_pcts[0]:.1f}% B1(Minor)={c_pcts[1]:.1f}% B2(Rook)={c_pcts[2]:.1f}% "
+        f"B3(NoQ)={c_pcts[3]:.1f}% B4(QEnd)={c_pcts[4]:.1f}% B5(Sac)={c_pcts[5]:.1f}% "
+        f"B6(OpenQ)={c_pcts[6]:.1f}% B7(Closed)={c_pcts[7]:.1f}%"
+    )
+    print(f"Schedule: {epochs} epochs x {steps_per_epoch:,} steps/epoch (batch={batch_size}, total={total_steps:,} steps)")
+    print("=" * 100, flush=True)
 
     params = init_calyx13_params(cfg, seed=202613)
     ema_params = jax.tree_util.tree_map(lambda x: x, params)
@@ -362,21 +382,22 @@ def train_calyx13(
 
     def _label_fn(p: Dict[str, Any]) -> Dict[str, str]:
         return {
-            k: ("muon" if k in ("mbon_w", "w2", "wp_z", "wv") else "adamw")
+            k: ("muon" if k in ("mbon_w", "w2", "wp_z", "wv") else ("ft" if k == "ft_w" else "adamw"))
             for k in p
         }
 
     muon_opt = (
-        optax.contrib.muon(learning_rate=_cos_sched(lr_muon), weight_decay=1e-4)
+        optax.contrib.muon(learning_rate=_cos_sched(lr_muon), weight_decay=2e-4)
         if hasattr(optax, "contrib") and hasattr(optax.contrib, "muon")
-        else optax.adamw(learning_rate=_cos_sched(lr_adamw), weight_decay=1e-4)
+        else optax.adamw(learning_rate=_cos_sched(lr_adamw), weight_decay=2e-4)
     )
     opt = optax.chain(
         optax.clip_by_global_norm(1.5),
         optax.multi_transform(
             {
                 "muon": muon_opt,
-                "adamw": optax.adamw(learning_rate=_cos_sched(lr_adamw), weight_decay=2e-4),
+                "ft": optax.adamw(learning_rate=_cos_sched(lr_adamw), weight_decay=2.0e-3),
+                "adamw": optax.adamw(learning_rate=_cos_sched(lr_adamw), weight_decay=2.0e-4),
             },
             _label_fn(params),
         ),
@@ -426,7 +447,7 @@ def train_calyx13(
         hub_b = jnp.where(err_cp <= 0.5, 0.5 * err_cp * err_cp, 0.5 * (err_cp - 0.25))
         loss_cp = jnp.sum(hub_b * w_val) / jnp.maximum(jnp.sum(w_val), 1.0)
 
-        # 2. Low-Rank Policy Cross-Entropy (best move vs 3 legal negatives)
+        # 2. Low-Rank Policy Cross-Entropy (best move vs 3 legal negatives) + Mikhail Tal Sacrifice 2.2x Boost!
         loss_pol = jnp.array(0.0, dtype=jnp.float32)
         pol_acc = jnp.array(0.0, dtype=jnp.float32)
         if cfg.policy_rank > 0 and "z" in out:
@@ -435,8 +456,11 @@ def train_calyx13(
             logits_m = jnp.where(mask_4 > 0.5, logits_4, -1e9)
             has_pol = (mask_4[:, 0] > 0.5) & (jnp.sum(mask_4, axis=-1) >= 2.0)
             log_sm = jax.nn.log_softmax(logits_m, axis=-1)[:, 0]
+            is_tal_sac = (batch["mat_cp"] <= -150.0) & (batch["cp"] >= 100.0)
+            is_pam = (batch["flags"] & 4) != 0
+            pol_w = has_pol.astype(jnp.float32) * jnp.where(is_tal_sac, 2.2, jnp.where(is_pam, 1.4, 1.0))
+            loss_pol = -jnp.sum(log_sm * pol_w) / jnp.maximum(jnp.sum(pol_w), 1.0)
             has_f = has_pol.astype(jnp.float32)
-            loss_pol = -jnp.sum(log_sm * has_f) / jnp.maximum(jnp.sum(has_f), 1.0)
             pol_acc = jnp.sum((jnp.argmax(logits_m, axis=-1) == 0).astype(jnp.float32) * has_f) / jnp.maximum(
                 jnp.sum(has_f), 1.0
             )
@@ -450,10 +474,21 @@ def train_calyx13(
         loss_apl = 15.0 * (act_soft - apl_t) ** 2
 
         total = 2.0 * loss_wdl + 0.65 * loss_cp + 0.35 * loss_pol + loss_apl
-        cp_mae = jnp.mean(jnp.abs(out["pred_cp"] - batch["cp"]))
+        abs_err = jnp.abs(out["pred_cp"] - batch["cp"])
+        cp_mae = jnp.mean(abs_err)
         quiet_f = is_quiet.astype(jnp.float32)
-        quiet_mae = jnp.sum(jnp.abs(out["pred_cp"] - batch["cp"]) * quiet_f) / jnp.maximum(jnp.sum(quiet_f), 1.0)
+        quiet_mae = jnp.sum(abs_err * quiet_f) / jnp.maximum(jnp.sum(quiet_f), 1.0)
+        # Battleground QuietMAE (|cp| <= 500): true chess precision excluding +-2500 forced mates!
+        bg_f = (is_quiet & (jnp.abs(batch["cp"]) <= 500.0)).astype(jnp.float32)
+        bg_mae = jnp.sum(abs_err * bg_f) / jnp.maximum(jnp.sum(bg_f), 1.0)
+        trap_f = (((batch["flags"] & 2) != 0) & (jnp.abs(batch["cp"]) <= 700.0)).astype(jnp.float32)
+        trap_mae = jnp.sum(abs_err * trap_f) / jnp.maximum(jnp.sum(trap_f), 1.0)
         wdl_acc = jnp.mean((jnp.argmax(out["wdl_logits"], axis=-1) == jnp.argmax(batch["wdl"], axis=-1)).astype(jnp.float32))
+        per_stack_mae = jnp.array([
+            jnp.sum(abs_err * ((batch["stack"] == b) & (jnp.abs(batch["cp"]) <= 500.0)).astype(jnp.float32))
+            / jnp.maximum(jnp.sum(((batch["stack"] == b) & (jnp.abs(batch["cp"]) <= 500.0)).astype(jnp.float32)), 1.0)
+            for b in range(8)
+        ])
         return total, {
             "loss": total,
             "wdl": loss_wdl,
@@ -462,8 +497,11 @@ def train_calyx13(
             "pol_acc": pol_acc,
             "cp_mae": cp_mae,
             "quiet_mae": quiet_mae,
+            "bg_mae": bg_mae,
+            "trap_mae": trap_mae,
             "wdl_acc": wdl_acc,
             "active_pct": act * 100.0,
+            "stack_mae": per_stack_mae,
         }
 
     def _make_step(qat_flag: bool):
@@ -522,56 +560,69 @@ def train_calyx13(
                 jb = {k: jnp.asarray(v) for k, v in b.items()}
                 params, ema_params, opt_state, met = step_fn(params, ema_params, opt_state, jb, jnp.float32(apl_t))
                 tr_n += 1
-                if tr_n % 250 == 0 or tr_n == steps_per_epoch:
+                if tr_n % 500 == 0 or tr_n == steps_per_epoch:
                     m_h = jax.device_get(met)
-                    for k, v in m_h.items():
-                        tr_acc[k] = tr_acc.get(k, 0.0) + float(v)
                     dt_now = time.time() - t0
                     print(
                         f"  [Ep {ep:02d}/{epochs:02d} {'QAT' if qat_active else 'FP '}] "
                         f"step {tr_n:5d}/{steps_per_epoch} | loss={float(m_h['loss']):.4f} "
-                        f"quietMAE={float(m_h['quiet_mae']):5.1f}cp wdlAcc={float(m_h['wdl_acc'])*100:5.1f}% "
-                        f"pol4={float(m_h['pol_acc'])*100:5.1f}% activeKC={float(m_h['active_pct']):4.1f}% "
-                        f"({tr_n * batch_size / max(dt_now, 1e-3):,.0f} pos/s)",
+                        f"bgMAE={float(m_h['bg_mae']):4.1f}cp trapMAE={float(m_h['trap_mae']):5.1f}cp "
+                        f"wdl={float(m_h['wdl_acc'])*100:5.1f}% pol4={float(m_h['pol_acc'])*100:5.1f}% "
+                        f"KC={float(m_h['active_pct']):4.1f}% ({tr_n * batch_size / max(dt_now, 1e-3):,.0f} pos/s)",
                         flush=True,
                     )
 
             # Validation pass on held-out `val.sc13` using EMA weights
-            val_sums: Dict[str, float] = {}
+            val_sums: Dict[str, Any] = {}
             val_n = 0
             for b in iter_sc13_batches(val_mm, batch_size=batch_size, shuffle=False):
                 jb = {k: jnp.asarray(v) for k, v in b.items()}
                 m_h = jax.device_get(eval_fn(ema_params, jb, jnp.float32(apl_t)))
                 for k, v in m_h.items():
-                    val_sums[k] = val_sums.get(k, 0.0) + float(v)
+                    if k == "stack_mae":
+                        val_sums[k] = val_sums.get(k, np.zeros((8,), dtype=np.float64)) + np.asarray(v, dtype=np.float64)
+                    else:
+                        val_sums[k] = val_sums.get(k, 0.0) + float(v)
                 val_n += 1
-            vm = {k: v / max(1, val_n) for k, v in val_sums.items()}
+            vm = {k: (v / max(1, val_n)) for k, v in val_sums.items()}
+            sm = vm.pop("stack_mae")
             ep_sec = time.time() - t0
             is_best = vm["loss"] < best_val_loss
             if is_best:
                 best_val_loss = vm["loss"]
                 save_calyx13(jax.device_get(ema_params), cfg, best_net_path)
-            save_calyx13(jax.device_get(ema_params), cfg, export_dir / f"saccadion13_ep{ep:02d}.saccnet")
+            save_calyx13(jax.device_get(ema_params), cfg, export_dir / "saccadion13_latest.saccnet")
 
-            arena_str = ""
+            arena_line = "  ARENA   : warming up..."
             if arena is not None:
                 st_a = arena.get_status()
                 if st_a.get("games_played", 0) > 0:
-                    arena_str = (
-                        f" | ARENA={st_a['real_elo']:.0f} +/-{st_a['elo_ci']:.0f} Elo "
-                        f"({st_a['games_played']}g: {st_a['wins']}W-{st_a['draws']}D-{st_a['losses']}L)"
+                    eng_parts = [f"{k}:{v[0]}W-{v[1]}D-{v[2]}L" for k, v in sorted(st_a.get("per_engine_wdl", {}).items())]
+                    arena_line = (
+                        f"  ARENA   : REAL ELO={st_a['real_elo']:.0f} +/-{st_a['elo_ci']:.0f} "
+                        f"({st_a['games_played']}g: {st_a['wins']}W-{st_a['draws']}D-{st_a['losses']}L) | "
+                        + "  ".join(eng_parts)
                     )
 
-            row = {"epoch": ep, "qat": qat_active, "sec": ep_sec, **{f"val_{k}": v for k, v in vm.items()}}
+            row = {"epoch": ep, "qat": qat_active, "sec": ep_sec, **{f"val_{k}": float(v) for k, v in vm.items()}}
             history.append(row)
-            print("=" * 96)
+            print("=" * 100)
             print(
                 f"EPOCH {ep:02d}/{epochs:02d} ({'STE-QAT' if qat_active else 'FP32   '}) | {ep_sec:.1f}s "
-                f"| ValLoss={vm['loss']:.4f} | QuietMAE={vm['quiet_mae']:.1f} cp | WDL={vm['wdl_acc']*100:.2f}% "
-                f"| Pol4={vm['pol_acc']*100:.1f}% | ActiveKC={vm['active_pct']:.2f}%{arena_str}"
+                f"| ValLoss={vm['loss']:.4f} | WDL={vm['wdl_acc']*100:.2f}% | Pol4={vm['pol_acc']*100:.1f}% "
+                f"| ActiveKC={vm['active_pct']:.2f}% (target {apl_target*100:.0f}%)"
                 + ("  *** NEW BEST -> SACCALY1 ***" if is_best else "")
             )
-            print("=" * 96, flush=True)
+            print(
+                f"  EVAL CP : Battleground(|cp|<=500)={vm['bg_mae']:.1f} cp | AllQuiet={vm['quiet_mae']:.1f} cp "
+                f"| PPL1-Traps={vm['trap_mae']:.1f} cp"
+            )
+            print(
+                f"  CALYX-8 : B0(PawnK)={sm[0]:.1f} | B1(Minor)={sm[1]:.1f} | B2(Rook)={sm[2]:.1f} | B3(NoQ)={sm[3]:.1f} "
+                f"| B4(QEnd)={sm[4]:.1f} | B5(Sac)={sm[5]:.1f} | B6(OpenQ)={sm[6]:.1f} | B7(Closed)={sm[7]:.1f} cp"
+            )
+            print(arena_line)
+            print("=" * 100, flush=True)
 
             with open(ckpt_latest, "wb") as f:
                 pickle.dump(

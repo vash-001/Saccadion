@@ -97,6 +97,7 @@ struct App {
     hash_mb: usize,
     threads: usize,
     policy_weight: i32,
+    tal_aggression: i32,
     weights: Option<PathBuf>,
 }
 
@@ -113,6 +114,7 @@ impl App {
             hash_mb,
             threads: default_threads(),
             policy_weight: 1024,
+            tal_aggression: 15,
             weights,
         }
     }
@@ -140,6 +142,7 @@ impl App {
         send("option name Hash type spin default 64 min 1 max 4096");
         send(format!("option name Threads type spin default {} min 1 max 64", default_threads()));
         send("option name PolicyWeight type spin default 1024 min 0 max 4096");
+        send("option name TalAggression type spin default 15 min 0 max 100");
         send("option name WeightsPath type string default <empty>");
         send("option name ClearHash type button");
         send("uciok");
@@ -213,6 +216,11 @@ impl App {
                     self.policy_weight = w.clamp(0, 4096);
                 }
             }
+            "talaggression" => {
+                if let Ok(t) = value.parse::<i32>() {
+                    self.tal_aggression = t.clamp(0, 100);
+                }
+            }
             "clearhash" => {
                 if let Some(e) = self.engine.as_mut() {
                     e.new_game();
@@ -233,7 +241,12 @@ impl App {
     fn go(&mut self, tokens: &[&str]) {
         self.settle(true);
         let Some(engine) = self.engine.take() else { return };
-        let mut cfg = CalyxSearchConfig { threads: self.threads, policy_weight: self.policy_weight, ..Default::default() };
+        let mut cfg = CalyxSearchConfig {
+            threads: self.threads,
+            policy_weight: self.policy_weight,
+            tal_aggression: self.tal_aggression,
+            ..Default::default()
+        };
         let (mut time, mut inc, mut moves_to_go, mut movetime) = (0u64, 0u64, None, 0u64);
         let mut i = 1usize;
         let num = |i: &mut usize| -> Option<u64> {

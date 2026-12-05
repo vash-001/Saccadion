@@ -20,20 +20,20 @@ import shutil
 import subprocess
 import sys
 
-# ======================== SACCADION 13 CONFIGURATION ========================
+# ======================== SACCADION 13.5 STAGE-2 CONFIGURATION ========================
 REPO_URL = "https://github.com/vash-001/Saccadion.git"
-CALYX_TIER = "pro"               # "tiny" | "pro" (N=1024, M=64, H=64, R=32) | "apex" (N=1536)
-LICHESS_DEEP_POS = 4_000_000     # 4M Lichess CC0 Depth 20-60+ positions (~256 MB on disk!)
-FISHTEST_GAMES = 25_000          # + ~2.5M Stockfish Fishtest DFRC/UHO game positions (~160 MB!)
-VAL_POSITIONS = 120_000          # Strictly held-out Lichess Deep Eval validation set
-EPOCHS = 12                      # Last 3 epochs automatically activate exact STE-QAT!
-BATCH_SIZE = 1024                # Fast TPU utilization (> 40,000 pos/s!)
+CALYX_TIER = "pro"               # "pro" (N=1024, M=64, H=64, R=32) | "apex" (Stage 3: N=1536!)
+LICHESS_DEEP_POS = 16_000_000    # Stage 2: 16M UNIQUE Lichess CC0 Depth 20-60+ positions (~976 MB!)
+FISHTEST_GAMES = 30_000          # + ~3M Stockfish Fishtest DFRC/UHO positions (~185 MB!) => ~19M unique pos!
+VAL_POSITIONS = 150_000          # Strictly held-out Lichess Deep Eval validation set
+EPOCHS = 6                       # 6 epochs x 19M = 114M position-views (~13 min total; last 2 epochs STE-QAT!)
+BATCH_SIZE = 1024                # ~149,000 pos/s on Colab TPU!
 LR_MUON = 3.0e-3
 LR_ADAMW = 1.2e-3
-APL_TARGET = 0.09                # 9.0% active Kenyon Cells (< 2.5 us AVX2 eval!)
+APL_TARGET = 0.09                # Smoothly annealed to 9.0% active KCs (< 2.5 us AVX2 eval!)
 ENABLE_CPU_ARENA = True          # Live Multi-Engine Arena (Stockfish, Berserk, Weiss, FairySF, Fruit)
 USE_GOOGLE_DRIVE = True
-# ============================================================================
+# ======================================================================================
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -101,7 +101,7 @@ def main() -> None:
             _run(["git", "pull", "--ff-only"], cwd=work_root)
         _run([sys.executable, "-m", "pip", "install", "-q", "optax", "python-chess", "zstandard"])
 
-    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx13_v3")
+    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx13_v4")
 
     train_pkg_root = str(work_root / "training")
     if train_pkg_root not in sys.path:
@@ -114,7 +114,7 @@ def main() -> None:
     from saccadion_tpu.train_calyx13 import prepare_calyx13_dataset, train_calyx13
 
     cfg = {"tiny": Calyx13Config.tiny, "pro": Calyx13Config.pro, "apex": Calyx13Config.apex}[CALYX_TIER]()
-    data_dir = persist_root / "data_calyx13_sc13"
+    data_dir = persist_root / "data_calyx13_stage2_20m"
     train_sc13, val_sc13 = prepare_calyx13_dataset(
         out_dir=data_dir,
         rust_packer=packer,
@@ -123,8 +123,8 @@ def main() -> None:
         val_positions=VAL_POSITIONS,
     )
 
-    ckpt_dir = persist_root / f"checkpoints_calyx13_{CALYX_TIER}"
-    export_dir = persist_root / f"exports_calyx13_{CALYX_TIER}"
+    ckpt_dir = persist_root / f"checkpoints_calyx13_stage2_{CALYX_TIER}"
+    export_dir = persist_root / f"exports_calyx13_stage2_{CALYX_TIER}"
     train_calyx13(
         cfg=cfg,
         train_sc13=train_sc13,

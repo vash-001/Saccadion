@@ -51,6 +51,8 @@ pub struct CalyxSearchConfig {
     pub threads: usize,
     /// History units per policy logit in quiet-move ordering (0 disables the policy head).
     pub policy_weight: i32,
+    /// Mikhail Tal WDL Sharpness (0 = pure objective, 15 = default creative sharpness, max 100).
+    pub tal_aggression: i32,
 }
 
 impl Default for CalyxSearchConfig {
@@ -62,6 +64,7 @@ impl Default for CalyxSearchConfig {
             hard_time_ms: 0,
             threads: 1,
             policy_weight: 1024,
+            tal_aggression: 15,
         }
     }
 }
@@ -180,6 +183,8 @@ struct Worker {
     clock_enabled: bool,
     max_nodes: u64,
     policy_weight: i32,
+    tal_aggression: i32,
+    root_color: Color,
     aborted: bool,
 }
 
@@ -246,6 +251,8 @@ impl Worker {
             clock_enabled: false,
             max_nodes: u64::MAX,
             policy_weight: 1024,
+            tal_aggression: 15,
+            root_color: Color::White,
             aborted: false,
         }
     }
@@ -288,10 +295,18 @@ impl Worker {
 
     // ---------------------------------------------------------------- evaluation
 
-    /// The Calyx at `ply`: the only static evaluation in the engine (side-to-move frame).
+    /// The Calyx at `ply`: the only static evaluation in the engine (side-to-move frame),
+    /// with optional root-color-signed Mikhail Tal WDL Sharpness in balanced positions.
     fn eval_calyx(&mut self, pos: &Position, ply: usize) -> i32 {
         calyx_eval(&self.stack, ply, pos, &self.net, &mut self.work, &mut self.evals[ply]);
-        self.evals[ply].cp
+        let cp = self.evals[ply].cp;
+        if self.tal_aggression > 0 && cp.abs() <= 140 {
+            let sharpness = (1.0 - self.evals[ply].wdl[1]).clamp(0.0, 1.0);
+            let bonus = (sharpness * self.tal_aggression as f32 * 0.35).round() as i32;
+            let sign = if pos.side_to_move == self.root_color { 1 } else { -1 };
+            return cp + sign * bonus;
+        }
+        cp
     }
 
     /// Computes the policy latent of the node at `ply` (once per node, only where quiets are scored).
@@ -1230,6 +1245,8 @@ impl CalyxSearchEngine {
         main.aborted = false;
         main.max_nodes = cfg.max_nodes;
         main.policy_weight = cfg.policy_weight;
+        main.tal_aggression = cfg.tal_aggression;
+        main.root_color = pos.side_to_move;
         main.moved.fill(u16::MAX);
         main.prev_moves.fill(Move::NULL);
         main.pv_len.fill(0);
@@ -1251,9 +1268,13 @@ impl CalyxSearchEngine {
                 let stop = Arc::clone(&self.stop);
                 let mut pos_h = pos.clone();
                 let max_nodes = cfg.max_nodes;
+                let tal_agg = cfg.tal_aggression;
+                let root_col = pos.side_to_move;
                 scope.spawn(move || {
                     let mut worker = Worker::new(net, tt, shared, stop);
                     worker.max_nodes = max_nodes;
+                    worker.tal_aggression = tal_agg;
+                    worker.root_color = root_col;
                     worker.stack.reset_root(&pos_h, &worker.net);
                     // Helpers start at different depths so their results complement the main thread.
                     let mut d = 1 + (tid & 1) as i32;
