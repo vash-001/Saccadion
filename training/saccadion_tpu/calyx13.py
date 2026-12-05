@@ -473,8 +473,14 @@ def export_calyx13_bytes(params: Dict[str, Any], cfg: Calyx13Config) -> bytes:
 
 
 def save_calyx13(params: Dict[str, Any], cfg: Calyx13Config, path: Path) -> Path:
+    import os
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(export_calyx13_bytes(params, cfg))
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(export_calyx13_bytes(params, cfg))
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
     return path
 
 

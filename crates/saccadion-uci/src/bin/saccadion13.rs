@@ -719,13 +719,16 @@ fn run_selfplay_cli(net: Arc<CalyxNet>, out_path: &Path, total_games: usize, nod
                     }
 
                     let g_done = done_c.fetch_add(1, Ordering::Relaxed) + 1;
-                    if g_done % 100 == 0 || g_done == total_games {
+                    if g_done == 1 || g_done % 20 == 0 || g_done == total_games {
                         let dt = t0.elapsed().as_secs_f64().max(1e-3);
+                        let gps = g_done as f64 / dt;
+                        let eta_m = ((total_games - g_done) as f64 / gps.max(1e-6)) / 60.0;
                         send(format!(
-                            "  [SelfPlay {}T] games={}/{} | W/D/L={}/{}/{} | {:.1} games/s ({:.1}s)",
+                            "  [SelfPlay {}T] games={}/{} ({:.1}%) | W/D/L={}/{}/{} | {:.2} g/s | elapsed={:.0}s | ETA={:.1}m",
                             n_threads, g_done, total_games,
+                            100.0 * g_done as f64 / total_games.max(1) as f64,
                             wc.load(Ordering::Relaxed), dc.load(Ordering::Relaxed), lc.load(Ordering::Relaxed),
-                            g_done as f64 / dt, dt
+                            gps, dt, eta_m
                         ));
                     }
                 }

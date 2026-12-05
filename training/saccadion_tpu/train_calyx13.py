@@ -237,6 +237,25 @@ def stream_lichess_deep_eval_to_tsv(
     return kept
 
 
+def _copy_and_fsync(src: Path, dst: Path, label: str) -> None:
+    """Atomically copies `src` -> `dst` and calls `os.fsync` so Google Drive FUSE flushes it immediately."""
+    import os
+    import shutil
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    t0 = time.time()
+    sz_mb = src.stat().st_size / (1024.0 * 1024.0)
+    print(f"[Drive SYNC] Copying {label} ({sz_mb:.1f} MB) -> {dst} ...", flush=True)
+    shutil.copy2(src, tmp)
+    with open(tmp, "rb+") as f:
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(dst)
+    real_mb = dst.stat().st_size / (1024.0 * 1024.0)
+    print(f"[Drive SYNC OK] Verified {label}: {real_mb:.1f} MB on disk in {time.time() - t0:.1f}s -> {dst}", flush=True)
+
+
 def prepare_calyx13_dataset(
     out_dir: Path,
     rust_packer: Path,
@@ -250,8 +269,18 @@ def prepare_calyx13_dataset(
     out_dir.mkdir(parents=True, exist_ok=True)
     train_sc13 = out_dir / "train.sc13"
     val_sc13 = out_dir / "val.sc13"
-    if train_sc13.exists() and val_sc13.exists():
-        print(f"Using cached Calyx13 64B shards: {train_sc13} & {val_sc13}")
+    try:
+        du = shutil.disk_usage(out_dir)
+        print(
+            f"[Drive Audit] {out_dir} | Free={du.free / (1024**3):.1f} GB / Total={du.total / (1024**3):.1f} GB "
+            f"| train.sc13={'OK (' + f'{train_sc13.stat().st_size/1e6:.1f} MB)' if train_sc13.exists() else 'MISSING'} "
+            f"| val.sc13={'OK (' + f'{val_sc13.stat().st_size/1e6:.1f} MB)' if val_sc13.exists() else 'MISSING'}",
+            flush=True,
+        )
+    except Exception:
+        pass
+    if train_sc13.exists() and val_sc13.exists() and train_sc13.stat().st_size > 1024 and val_sc13.stat().st_size > 1024:
+        print(f"Using cached Calyx13 64B shards: {train_sc13} & {val_sc13}", flush=True)
         return train_sc13, val_sc13
 
     # Do ALL heavy temp TSV & Rust packing on local SSD (/tmp) instead of slow Google Drive FUSE!
@@ -338,7 +367,7 @@ def prepare_calyx13_dataset(
             if rc_rust != 0:
                 raise RuntimeError(f"Rust pack-calyx-jsonl-stdin failed with rc={rc_rust}")
 
-        shutil.copy2(local_val_sc13, val_sc13)
+        _copy_and_fsync(local_val_sc13, val_sc13, "val.sc13")
         raw_shards.append(li_sc13)
         local_val_sc13.unlink(missing_ok=True)
 
@@ -358,7 +387,7 @@ def prepare_calyx13_dataset(
     assert raw_shards, "No Calyx13 shards generated!"
     local_train_sc13 = local_work / "train.sc13"
     subprocess.run([str(rust_packer), "shuffle-calyx", str(local_train_sc13), *[str(p) for p in raw_shards]], check=True)
-    shutil.copy2(local_train_sc13, train_sc13)
+    _copy_and_fsync(local_train_sc13, train_sc13, "train.sc13")
     for p in raw_shards + [local_train_sc13]:
         p.unlink(missing_ok=True)
     return train_sc13, val_sc13
@@ -619,15 +648,17 @@ def train_calyx13(
                 jb = {k: jnp.asarray(v) for k, v in b.items()}
                 params, ema_params, opt_state, met = step_fn(params, ema_params, opt_state, jb, jnp.float32(apl_t))
                 tr_n += 1
-                if tr_n % 500 == 0 or tr_n == steps_per_epoch:
+                if tr_n == 10 or tr_n % 100 == 0 or tr_n == steps_per_epoch:
                     m_h = jax.device_get(met)
                     dt_now = time.time() - t0
+                    sps = tr_n / max(dt_now, 1e-3)
+                    eta_m = ((steps_per_epoch - tr_n) / max(sps, 1e-6)) / 60.0
                     print(
                         f"  [Ep {ep:02d}/{epochs:02d} {'QAT' if qat_active else 'FP '}] "
                         f"step {tr_n:5d}/{steps_per_epoch} | loss={float(m_h['loss']):.4f} "
                         f"bgMAE={float(m_h['bg_mae']):4.1f}cp trapMAE={float(m_h['trap_mae']):5.1f}cp "
                         f"wdl={float(m_h['wdl_acc'])*100:5.1f}% pol4={float(m_h['pol_acc'])*100:5.1f}% "
-                        f"KC={float(m_h['active_pct']):4.1f}% ({tr_n * batch_size / max(dt_now, 1e-3):,.0f} pos/s)",
+                        f"KC={float(m_h['active_pct']):4.1f}% ({tr_n * batch_size / max(dt_now, 1e-3):,.0f} pos/s | ETA {eta_m:.1f}m)",
                         flush=True,
                     )
 
@@ -650,6 +681,10 @@ def train_calyx13(
             if is_best:
                 best_val_loss = vm["loss"]
                 save_calyx13(jax.device_get(ema_params), cfg, best_net_path)
+                print(
+                    f"  [Drive SYNC OK] Saved BEST SACCALY1 ({best_net_path.stat().st_size / 1e6:.2f} MB) -> {best_net_path}",
+                    flush=True,
+                )
             save_calyx13(jax.device_get(ema_params), cfg, export_dir / "saccadion13_latest.saccnet")
 
             arena_line = "  ARENA   : warming up..."
@@ -683,7 +718,9 @@ def train_calyx13(
             print(arena_line)
             print("=" * 100, flush=True)
 
-            with open(ckpt_latest, "wb") as f:
+            import os as _os
+            ckpt_tmp = ckpt_latest.with_suffix(".pkl.tmp")
+            with open(ckpt_tmp, "wb") as f:
                 pickle.dump(
                     {
                         "params": jax.device_get(params),
@@ -695,6 +732,13 @@ def train_calyx13(
                     },
                     f,
                 )
+                f.flush()
+                _os.fsync(f.fileno())
+            ckpt_tmp.replace(ckpt_latest)
+            print(
+                f"  [Drive SYNC OK] Saved checkpoint Ep {ep:02d} ({ckpt_latest.stat().st_size / 1e6:.1f} MB) -> {ckpt_latest}",
+                flush=True,
+            )
     finally:
         if arena is not None:
             arena.stop()

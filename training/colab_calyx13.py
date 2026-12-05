@@ -122,7 +122,7 @@ def main() -> None:
     except Exception:
         pass
 
-    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx16_v2")
+    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx16_v3")
     sacc13_bin = work_root / "target" / "release" / "saccadion13"
 
     train_pkg_root = str(work_root / "training")
