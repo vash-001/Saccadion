@@ -1,5 +1,6 @@
 //! Saccadion Strategic Data Forge crate & CLI tool.
 
+pub mod calyx_pack;
 pub mod format;
 pub mod pgn;
 pub mod pipeline;

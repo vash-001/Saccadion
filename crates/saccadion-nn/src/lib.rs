@@ -1,5 +1,6 @@
 //! Saccadion-1 Pure-Rust Neural Architecture (All 9 FlyWire v783 Circuits).
 
+pub mod calyx;
 pub mod config;
 pub mod plasticity;
 pub mod simd;
@@ -7,6 +8,9 @@ pub mod stream_a;
 pub mod stream_b;
 pub mod weights;
 
+pub use calyx::{
+    calyx_eval, calyx_policy_prepare, calyx_policy_score, CalyxConfig, CalyxEval, CalyxNet, CalyxStack, CalyxWork,
+};
 pub use config::ModelConfig;
 pub use plasticity::{DopaminePlasticityState, PlasticityParams, SparseActiveKc};
 pub use stream_a::{

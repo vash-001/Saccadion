@@ -184,6 +184,9 @@ impl StreamBQuantCache {
 #[derive(Clone, Debug)]
 pub struct SaccadionWeights {
     pub cfg: ModelConfig,
+    /// Saccadion 13 "One Calyx": when present, this single net is the evaluator at every node and
+    /// every legacy tensor below is dead weight kept only so old code paths stay valid.
+    pub calyx: Option<crate::calyx::CalyxNet>,
     /// Deterministic FlyHash sparse claw indices: [plastic_dim_per_hemi * flyhash_claws].
     pub flyhash_claws: Vec<u16>,
 
@@ -621,6 +624,7 @@ impl SaccadionWeights {
             a_gf_out_w,
             a_gf_out_b,
             version: SACCNET_VERSION,
+            calyx: None,
             a_gf_looming_w: alloc_init(stacks * GF_H1 * GF_LOOMING_DIM, 0.08, &mut rng),
             a_gf_looming_active: true,
             a_ft_weight_i16,
@@ -734,6 +738,9 @@ impl SaccadionWeights {
 
     /// Saves complete weights into canonical `.saccnet` binary format (little-endian FP32 or quantized).
     pub fn save_saccnet(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(net) = &self.calyx {
+            return net.save(path);
+        }
         let f = File::create(path)?;
         let mut w = BufWriter::new(f);
 
@@ -874,6 +881,17 @@ impl SaccadionWeights {
         w.flush()
     }
 
+    /// Loads a One-Calyx (`SACCALY1`) net: the single evaluator used at every node of
+    /// Saccadion 13. The legacy tensors are filled with a tiny deterministic net so that code
+    /// paths outside the Calyx search keep a valid `SaccadionWeights`.
+    pub fn load_calyx(path: &Path) -> std::io::Result<Self> {
+        let net = crate::calyx::CalyxNet::load(path)?;
+        let mut w = Self::init_random(ModelConfig::tiny(), 0xC0A1_7E11);
+        w.version = crate::calyx::CALYX_SACCNET_VERSION;
+        w.calyx = Some(net);
+        Ok(w)
+    }
+
     /// Loads a `.saccnet` binary weight file exported from JAX TPU training or Rust.
     pub fn load_saccnet(path: &Path) -> std::io::Result<Self> {
         let f = File::open(path)?;
@@ -881,6 +899,9 @@ impl SaccadionWeights {
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
+        if magic == crate::calyx::CALYX_MAGIC {
+            return Self::load_calyx(path);
+        }
         if magic != SACCNET_MAGIC {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1161,6 +1182,7 @@ impl SaccadionWeights {
         );
 
         Ok(Self {
+            calyx: None,
             cfg,
             flyhash_claws,
             a_ft_weight,

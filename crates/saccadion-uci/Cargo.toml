@@ -7,6 +7,10 @@ edition.workspace = true
 name = "saccadion"
 path = "src/main.rs"
 
+[[bin]]
+name = "saccadion13"
+path = "src/bin/saccadion13.rs"
+
 [dependencies]
 saccadion-chess = { path = "../saccadion-chess" }
 saccadion-nn = { path = "../saccadion-nn" }

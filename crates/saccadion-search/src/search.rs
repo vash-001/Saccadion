@@ -119,6 +119,10 @@ pub struct SearchResult {
     pub ppl1_updates: u64,
     pub elapsed_ms: u64,
     pub pv: Vec<Move>,
+    /// Deepest ply reached in the iteration (Calyx search only).
+    pub seldepth: i32,
+    /// Permillage of used transposition-table entries (Calyx search only).
+    pub hashfull: i32,
 }
 
 /// Saccadion-10.3 Drosophila Descending-Neuron (DN) Neuromodulatory Search Controller:
@@ -1845,6 +1849,8 @@ impl SearchEngine {
                     ppl1_updates: main_worker.plasticity.ppl1_updates,
                     elapsed_ms: start_time.elapsed().as_millis() as u64,
                     pv: best_pv.clone(),
+                    seldepth: 0,
+                    hashfull: 0,
                 };
                 on_info(&snap);
 
@@ -1909,6 +1915,8 @@ impl SearchEngine {
             ppl1_updates: self.plasticity.ppl1_updates,
             elapsed_ms: start_time.elapsed().as_millis() as u64,
             pv: best_pv,
+            seldepth: 0,
+            hashfull: 0,
         }
     }
 }

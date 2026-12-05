@@ -5,12 +5,19 @@ use saccadion_chess::features::{
     extract_bilateral_sparse, extract_chess_graph_adj, extract_lateral_horn_features,
     extract_stream_b_board, LATERAL_HORN_DIM, STREAM_B_SQ_FEAT_DIM,
 };
+use saccadion_chess::movegen::generate_legal;
+use saccadion_chess::position::Position;
+use saccadion_chess::types::{Color, Move, MoveList};
+use saccadion_data::calyx_pack::{
+    read_calyx13_shard_raw, write_calyx13_shard, CalyxRecord, CALYX13_RECORD_BYTES,
+    CALYX13_SHARD_MAGIC,
+};
 use saccadion_data::format::{read_sacc_shard, write_sacc_shard, SaccRecord};
 use saccadion_data::pgn::parse_pgn_text;
 use saccadion_data::pipeline::{extract_trajectory_windows, game_to_sacc_records};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -362,6 +369,142 @@ fn run_predecode(out_cache_dir: &Path, shard_paths: &[PathBuf]) {
     );
 }
 
+fn parse_uci_move_fast(pos: &mut Position, uci: &str) -> Option<Move> {
+    let mut list = MoveList::new();
+    generate_legal(pos, &mut list);
+    for &mv in list.as_slice() {
+        if mv.to_uci() == uci {
+            return Some(mv);
+        }
+    }
+    None
+}
+
+fn run_pack_calyx_tsv(input: &Path, output: &Path) {
+    let t0 = Instant::now();
+    let f = File::open(input).expect("open tsv");
+    let reader = BufReader::with_capacity(1 << 20, f);
+    let mut recs: Vec<CalyxRecord> = Vec::with_capacity(262_144);
+    let mut rng_s: u64 = 0x5ACC_1313_0000_0001;
+    let mut calyx_counts = [0usize; 8];
+
+    for line in reader.lines().map_while(Result::ok) {
+        let mut parts = line.split('\t');
+        let Some(fen) = parts.next() else { continue };
+        let Some(cp_s) = parts.next() else { continue };
+        let best_uci = parts.next().unwrap_or("");
+        let depth: u8 = parts.next().and_then(|s| s.parse::<u8>().ok()).unwrap_or(24);
+        let Ok(cp_val) = cp_s.parse::<f32>() else { continue };
+        let Ok(mut pos) = Position::from_fen(fen) else { continue };
+        let best_mv = if !best_uci.is_empty() {
+            parse_uci_move_fast(&mut pos, best_uci)
+        } else {
+            None
+        };
+        let rec = CalyxRecord::from_position(&pos, cp_val, None, best_mv, depth, true, &mut rng_s);
+        calyx_counts[rec.stack as usize & 7] += 1;
+        recs.push(rec);
+    }
+
+    write_calyx13_shard(output, &recs).expect("write sc13");
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "Packed {} Lichess-Deep Calyx13 64B records ({:.1} MB) in {:.2}s ({:.0} pos/s) -> {}",
+        recs.len(),
+        (recs.len() * CALYX13_RECORD_BYTES) as f64 / (1024.0 * 1024.0),
+        dt,
+        recs.len() as f64 / dt.max(1e-6),
+        output.display()
+    );
+}
+
+fn run_pack_calyx_pgn(input: &Path, output: &Path, max_games: usize) {
+    let t0 = Instant::now();
+    let pgn_text = fs::read_to_string(input).expect("read pgn");
+    let games = parse_pgn_text(&pgn_text);
+    let mut recs: Vec<CalyxRecord> = Vec::with_capacity(games.len().min(max_games) * 80);
+    let mut rng_s: u64 = 0x5ACC_1313_0000_0002;
+    let mut calyx_counts = [0usize; 8];
+
+    for g in games.iter().take(max_games) {
+        let mut pos = match &g.start_fen {
+            Some(fen) => Position::from_fen(fen).unwrap_or_else(|_| Position::startpos()),
+            None => Position::startpos(),
+        };
+        let has_any_eval = g.moves.iter().any(|&(_, ev)| ev.is_some());
+        for (ply, &(mv, ev_opt)) in g.moves.iter().enumerate() {
+            if has_any_eval && ev_opt.is_none() {
+                pos.make_move(mv);
+                continue;
+            }
+            let ev_stm = ev_opt.unwrap_or_else(|| pos.material_balance_stm() as f32);
+            let st = pos.calyx_regime_bucket();
+            let is_rare = st == 0 || st == 1 || st == 2 || st == 5;
+            if ev_opt.is_some() && ev_stm.abs() > 650.0 && !is_rare && (ply % 4 != 0) {
+                pos.make_move(mv);
+                continue;
+            }
+            let out_stm = if pos.side_to_move == Color::White {
+                g.white_result
+            } else {
+                1.0 - g.white_result
+            };
+            let rec = CalyxRecord::from_position(&pos, ev_stm, Some(out_stm), Some(mv), 14, false, &mut rng_s);
+            calyx_counts[rec.stack as usize & 7] += 1;
+            recs.push(rec);
+            pos.make_move(mv);
+        }
+    }
+
+    write_calyx13_shard(output, &recs).expect("write sc13");
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "Packed {} PGN Calyx13 64B records ({:.1} MB) in {:.2}s ({:.0} pos/s) -> {}",
+        recs.len(),
+        (recs.len() * CALYX13_RECORD_BYTES) as f64 / (1024.0 * 1024.0),
+        dt,
+        recs.len() as f64 / dt.max(1e-6),
+        output.display()
+    );
+}
+
+fn run_shuffle_calyx(output: &Path, inputs: &[PathBuf]) {
+    let t0 = Instant::now();
+    let mut all: Vec<[u8; CALYX13_RECORD_BYTES]> = Vec::new();
+    for p in inputs {
+        let chunk = read_calyx13_shard_raw(p).expect("read sc13");
+        all.extend(chunk);
+    }
+    let n = all.len();
+    let mut rng_s: u64 = 0x5ACC_1313_5A11_7777;
+    for idx in (1..n).rev() {
+        rng_s = rng_s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let sw = (z as usize) % (idx + 1);
+        all.swap(idx, sw);
+    }
+    let f = File::create(output).expect("create shuffled sc13");
+    let mut w = BufWriter::with_capacity(2 << 20, f);
+    w.write_all(&CALYX13_SHARD_MAGIC).expect("magic");
+    w.write_all(&1u32.to_le_bytes()).expect("ver");
+    w.write_all(&(n as u32).to_le_bytes()).expect("cnt");
+    let bytes = unsafe {
+        std::slice::from_raw_parts(all.as_ptr() as *const u8, n * CALYX13_RECORD_BYTES)
+    };
+    w.write_all(bytes).expect("write body");
+    w.flush().expect("flush");
+    println!(
+        "Shuffled {} Calyx13 64B records ({:.1} MB) in {:.2}s -> {}",
+        n,
+        (n * CALYX13_RECORD_BYTES) as f64 / (1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64(),
+        output.display()
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
@@ -369,6 +512,9 @@ fn main() {
         eprintln!("  saccadion-data pack <input.pgn> <output.sacc> [--traj]");
         eprintln!("  saccadion-data organize <input.pgn> <out_dir> [--val-pct 5] [--max-games 20000]");
         eprintln!("  saccadion-data predecode <out_cache_dir> <shard1.sacc> [shard2.sacc ...]");
+        eprintln!("  saccadion-data pack-calyx-pgn <input.pgn> <output.sc13> [--max-games N]");
+        eprintln!("  saccadion-data pack-calyx-tsv <input.tsv> <output.sc13>");
+        eprintln!("  saccadion-data shuffle-calyx <output.sc13> <in1.sc13> [in2.sc13 ...]");
         std::process::exit(1);
     }
 
@@ -377,6 +523,24 @@ fn main() {
         let out_cache = Path::new(&args[2]);
         let shards: Vec<PathBuf> = args[3..].iter().map(PathBuf::from).collect();
         run_predecode(out_cache, &shards);
+        return;
+    }
+    if mode == "pack-calyx-tsv" {
+        run_pack_calyx_tsv(Path::new(&args[2]), Path::new(&args[3]));
+        return;
+    }
+    if mode == "pack-calyx-pgn" {
+        let mut max_g = usize::MAX;
+        if args.len() >= 6 && args[4] == "--max-games" {
+            max_g = args[5].parse().unwrap_or(usize::MAX);
+        }
+        run_pack_calyx_pgn(Path::new(&args[2]), Path::new(&args[3]), max_g);
+        return;
+    }
+    if mode == "shuffle-calyx" {
+        let out_p = Path::new(&args[2]);
+        let ins: Vec<PathBuf> = args[3..].iter().map(PathBuf::from).collect();
+        run_shuffle_calyx(out_p, &ins);
         return;
     }
 

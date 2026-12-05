@@ -674,6 +674,9 @@ impl Position {
 
     pub fn is_repetition(&self) -> bool {
         let len = self.history.len();
+        if len == 0 {
+            return false;
+        }
         let back = (self.halfmove_clock as usize).min(len);
         let start = len - back;
         let mut i = len.saturating_sub(2);

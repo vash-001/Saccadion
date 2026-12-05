@@ -1,8 +1,11 @@
 //! Saccadion Neuro-Guided Hybrid CPU Search crate.
 
+pub mod calyx_search;
+pub mod calyx_tt;
 pub mod search;
 pub mod tt;
 
+pub use calyx_search::{time_allocation, CalyxSearchConfig, CalyxSearchEngine};
 pub use search::{SearchConfig, SearchEngine, SearchResult};
 pub use tt::{StrategicTT, TranspositionTable, MATE_SCORE, MATE_THRESHOLD};
 
