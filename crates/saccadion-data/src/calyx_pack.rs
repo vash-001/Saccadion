@@ -91,11 +91,14 @@ pub fn is_valid_standard_position(pos: &Position) -> bool {
         return false;
     }
     if let Some(ep) = pos.ep_square {
-        let ok_rank = match pos.side_to_move {
-            Color::White => ep.rank() == 5,
-            Color::Black => ep.rank() == 2,
+        let (ok_rank, cap_sq) = match pos.side_to_move {
+            Color::White => (ep.rank() == 5, Square::new(ep.0.saturating_sub(8))),
+            Color::Black => (ep.rank() == 2, Square::new((ep.0 + 8).min(63))),
         };
-        if !ok_rank {
+        if !ok_rank
+            || pos.piece_at(ep).is_some()
+            || pos.piece_at(cap_sq) != Some((pos.side_to_move.flip(), Piece::Pawn))
+        {
             return false;
         }
     }

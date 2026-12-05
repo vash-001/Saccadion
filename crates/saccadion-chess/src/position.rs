@@ -146,6 +146,32 @@ impl Position {
                 }
             }
         }
+        // Sanitize castling rights against actual King (e1/e8) & Rook (a1/h1/a8/h8) squares
+        // so corrupted/Chess960 FENs can NEVER generate an illegal castle on an empty king square!
+        if (rights & CastlingRights::WHITE_OO) != 0
+            && (pos.mailbox[4] != Some((Color::White, Piece::King))
+                || pos.mailbox[7] != Some((Color::White, Piece::Rook)))
+        {
+            rights &= !CastlingRights::WHITE_OO;
+        }
+        if (rights & CastlingRights::WHITE_OOO) != 0
+            && (pos.mailbox[4] != Some((Color::White, Piece::King))
+                || pos.mailbox[0] != Some((Color::White, Piece::Rook)))
+        {
+            rights &= !CastlingRights::WHITE_OOO;
+        }
+        if (rights & CastlingRights::BLACK_OO) != 0
+            && (pos.mailbox[60] != Some((Color::Black, Piece::King))
+                || pos.mailbox[63] != Some((Color::Black, Piece::Rook)))
+        {
+            rights &= !CastlingRights::BLACK_OO;
+        }
+        if (rights & CastlingRights::BLACK_OOO) != 0
+            && (pos.mailbox[60] != Some((Color::Black, Piece::King))
+                || pos.mailbox[56] != Some((Color::Black, Piece::Rook)))
+        {
+            rights &= !CastlingRights::BLACK_OOO;
+        }
         pos.castling = CastlingRights(rights);
 
         pos.ep_square = if parts[3] == "-" {

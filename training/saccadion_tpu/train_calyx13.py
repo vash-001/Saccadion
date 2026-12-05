@@ -277,10 +277,18 @@ def prepare_calyx13_dataset(
                 else:
                     ft.write(ln)
 
+        def _run_packer(cmd: List[str]) -> None:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.stdout:
+                print(res.stdout.strip(), flush=True)
+            if res.returncode != 0:
+                print(f"[PACKER ERROR rc={res.returncode}] stderr:\n{res.stderr}", flush=True)
+                res.check_returncode()
+
         local_val_sc13 = local_work / "val.sc13"
         li_sc13 = local_work / "lichess_train.sc13"
-        subprocess.run([str(rust_packer), "pack-calyx-tsv", str(tsv_val), str(local_val_sc13)], check=True)
-        subprocess.run([str(rust_packer), "pack-calyx-tsv", str(tsv_tr), str(li_sc13)], check=True)
+        _run_packer([str(rust_packer), "pack-calyx-tsv", str(tsv_val), str(local_val_sc13)])
+        _run_packer([str(rust_packer), "pack-calyx-tsv", str(tsv_tr), str(li_sc13)])
         shutil.copy2(local_val_sc13, val_sc13)
         raw_shards.append(li_sc13)
         for p in (local_tsv, tsv_val, tsv_tr, local_val_sc13):
