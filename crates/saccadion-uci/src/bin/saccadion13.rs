@@ -6,7 +6,8 @@
 
 use saccadion_chess::movegen::{generate_legal, parse_uci_move};
 use saccadion_chess::position::Position;
-use saccadion_chess::types::{Color, MoveList, Square};
+use saccadion_chess::types::{Color, Move, MoveList, Square};
+use saccadion_data::calyx_pack::{write_calyx13_shard, CalyxRecord};
 use saccadion_data::pgn::parse_pgn_text;
 use saccadion_nn::weights::SaccadionWeights;
 use saccadion_nn::{CalyxConfig, CalyxNet};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-const NAME: &str = "Saccadion 14.0 (One-Calyx + FlyWire RetroGNN Hybrid)";
+const NAME: &str = "Saccadion 16.0 (One-Calyx v2 + FlyWire RetroGNN Hybrid)";
 const AUTHOR: &str = "Saccadion Research Team";
 
 static OUT: OnceLock<Mutex<()>> = OnceLock::new();
@@ -570,6 +571,184 @@ impl App {
     }
 }
 
+fn run_selfplay_cli(net: Arc<CalyxNet>, out_path: &Path, total_games: usize, nodes_per_move: u64, threads: usize) {
+    let t0 = Instant::now();
+    // Warm up magic bitboards once before spawning workers
+    {
+        let mut p = Position::startpos();
+        let mut l = MoveList::new();
+        generate_legal(&mut p, &mut l);
+    }
+    let n_threads = threads.max(1).min(total_games.max(1));
+    let done_games = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let d_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let l_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let all_parts: Vec<Vec<CalyxRecord>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let net_c = Arc::clone(&net);
+            let done_c = Arc::clone(&done_games);
+            let wc = Arc::clone(&w_cnt);
+            let dc = Arc::clone(&d_cnt);
+            let lc = Arc::clone(&l_cnt);
+            let my_games = total_games / n_threads + usize::from(tid < (total_games % n_threads));
+            handles.push(scope.spawn(move || {
+                let mut engine = CalyxSearchEngine::from_net((*net_c).clone(), 16);
+                let mut rng: u64 = 0x5ACC_1616_1234_5678u64.wrapping_add((tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let mut next_u64 = || -> u64 {
+                    rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = rng;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^ (z >> 31)
+                };
+                let mut out_recs: Vec<CalyxRecord> = Vec::with_capacity(my_games * 75);
+                let mut legal = MoveList::new();
+
+                for _ in 0..my_games {
+                    engine.new_game();
+                    // Generate balanced 8-ply random opening battleground
+                    let mut pos = Position::startpos();
+                    for _attempt in 0..8 {
+                        pos = Position::startpos();
+                        let mut ok = true;
+                        for _ in 0..8 {
+                            legal.clear();
+                            generate_legal(&mut pos, &mut legal);
+                            if legal.is_empty() {
+                                ok = false;
+                                break;
+                            }
+                            let mv = legal.as_slice()[(next_u64() as usize) % legal.len()];
+                            pos.make_move(mv);
+                        }
+                        if ok {
+                            let (ev_cp, _, _, _) = engine.evaluate(&pos);
+                            if ev_cp.abs() <= 400 {
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut traj: Vec<(Position, f32, Move, [Move; 3], u8)> = Vec::with_capacity(120);
+                    let mut white_res: f32 = 0.5;
+                    let mut win_streak_w = 0u32;
+                    let mut win_streak_b = 0u32;
+
+                    for ply in 0..220usize {
+                        legal.clear();
+                        generate_legal(&mut pos, &mut legal);
+                        if legal.is_empty() {
+                            if pos.in_check() {
+                                white_res = if pos.side_to_move == Color::White { 0.0 } else { 1.0 };
+                            } else {
+                                white_res = 0.5;
+                            }
+                            break;
+                        }
+                        if pos.halfmove_clock >= 100 || pos.is_repetition() {
+                            white_res = 0.5;
+                            break;
+                        }
+                        let cfg = CalyxSearchConfig {
+                            max_depth: 18,
+                            max_nodes: nodes_per_move,
+                            threads: 1,
+                            policy_weight: 1024,
+                            tal_aggression: 20,
+                            ..Default::default()
+                        };
+                        let res = engine.search(&mut pos, &cfg, |_| {});
+                        if res.best_move.is_null() {
+                            break;
+                        }
+                        let cp_stm = res.score_cp.clamp(-2500, 2500);
+                        let cp_w = if pos.side_to_move == Color::White { cp_stm } else { -cp_stm };
+                        if ply >= 40 && cp_w >= 900 {
+                            win_streak_w += 1;
+                            win_streak_b = 0;
+                            if win_streak_w >= 5 {
+                                white_res = 1.0;
+                                break;
+                            }
+                        } else if ply >= 40 && cp_w <= -900 {
+                            win_streak_b += 1;
+                            win_streak_w = 0;
+                            if win_streak_b >= 5 {
+                                white_res = 0.0;
+                                break;
+                            }
+                        } else {
+                            win_streak_w = 0;
+                            win_streak_b = 0;
+                        }
+
+                        // Extract TOP-3 hardest rival moves via policy ranking (Hard-Negative Policy!)
+                        let ranked = engine.policy(&pos, legal.as_slice());
+                        let mut hard_negs = [Move::NULL; 3];
+                        let mut hi = 0usize;
+                        for (rmv, _) in ranked {
+                            if rmv != res.best_move {
+                                hard_negs[hi] = rmv;
+                                hi += 1;
+                                if hi >= 3 {
+                                    break;
+                                }
+                            }
+                        }
+
+                        if cp_stm.abs() <= 1400 || (ply % 4 == 0) {
+                            traj.push((pos.clone(), cp_stm as f32, res.best_move, hard_negs, res.depth.clamp(1, 255) as u8));
+                        }
+                        pos.make_move(res.best_move);
+                    }
+
+                    if white_res > 0.75 {
+                        wc.fetch_add(1, Ordering::Relaxed);
+                    } else if white_res < 0.25 {
+                        lc.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        dc.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    for (p_rec, cp_s, bmv, hnegs, dp) in traj {
+                        let out_stm = if p_rec.side_to_move == Color::White { white_res } else { 1.0 - white_res };
+                        out_recs.push(CalyxRecord::from_selfplay_hard_negs(&p_rec, cp_s, out_stm, bmv, &hnegs, dp));
+                    }
+
+                    let g_done = done_c.fetch_add(1, Ordering::Relaxed) + 1;
+                    if g_done % 100 == 0 || g_done == total_games {
+                        let dt = t0.elapsed().as_secs_f64().max(1e-3);
+                        send(format!(
+                            "  [SelfPlay {}T] games={}/{} | W/D/L={}/{}/{} | {:.1} games/s ({:.1}s)",
+                            n_threads, g_done, total_games,
+                            wc.load(Ordering::Relaxed), dc.load(Ordering::Relaxed), lc.load(Ordering::Relaxed),
+                            g_done as f64 / dt, dt
+                        ));
+                    }
+                }
+                out_recs
+            }));
+        }
+        handles.into_iter().map(|h| h.join().expect("selfplay worker")).collect()
+    });
+
+    let all_recs: Vec<CalyxRecord> = all_parts.into_iter().flatten().collect();
+    write_calyx13_shard(out_path, &all_recs).expect("write selfplay sc13");
+    let dt = t0.elapsed().as_secs_f64();
+    send(format!(
+        "SelfPlay COMPLETE: {} games -> {} Hard-Negative 64B records ({:.1} MB) in {:.1}s ({:.0} pos/s) -> {}",
+        total_games,
+        all_recs.len(),
+        (all_recs.len() * 64) as f64 / 1048576.0,
+        dt,
+        all_recs.len() as f64 / dt.max(1e-6),
+        out_path.display()
+    ));
+}
+
 fn warm_up(app: &mut App) {
     // The first move generation of the process builds the magic-bitboard tables; do it before a
     // clock is running.
@@ -610,6 +789,26 @@ fn main() {
                 Err(err) => eprintln!("warning: could not load cortex {p}: {err}"),
             }
         }
+    }
+    if let Some(s_idx) = args.iter().position(|a| a == "selfplay") {
+        let mut out_p = PathBuf::from("selfplay.sc13");
+        let mut games = 1000usize;
+        let mut nodes = 5000u64;
+        let mut threads = default_threads();
+        let mut i = s_idx + 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--out" | "-o" if i + 1 < args.len() => { out_p = PathBuf::from(&args[i + 1]); i += 2; }
+                "--games" | "-g" if i + 1 < args.len() => { games = args[i + 1].parse().unwrap_or(1000); i += 2; }
+                "--nodes" | "-n" if i + 1 < args.len() => { nodes = args[i + 1].parse().unwrap_or(5000); i += 2; }
+                "--threads" | "-t" if i + 1 < args.len() => { threads = args[i + 1].parse().unwrap_or(default_threads()); i += 2; }
+                _ => i += 1,
+            }
+        }
+        if let Some(e) = app.engine.as_ref() {
+            run_selfplay_cli(Arc::clone(&e.net), &out_p, games, nodes, threads);
+        }
+        return;
     }
     if let Some(r_idx) = args.iter().position(|a| a == "review") {
         if let Some(pgn_p) = args.get(r_idx + 1) {

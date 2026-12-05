@@ -1024,6 +1024,16 @@ class StockfishSparringArena:
                         break
 
                 outcome = board.outcome()
+                # Zero-Glitch Guard: NEVER record a premature/stalled game (< 16 plies without real outcome) as a fake DRAW!
+                if outcome is None and len(board.move_stack) < 16:
+                    if opp_proc is not None and spec.cmd is not None:
+                        try:
+                            opp_proc.close()
+                        except Exception:
+                            pass
+                        opp_procs.pop(spec.name, None)
+                    time.sleep(0.15)
+                    continue
                 if outcome is not None:
                     if outcome.winner is None:
                         score = 0.5

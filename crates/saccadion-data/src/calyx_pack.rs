@@ -271,6 +271,63 @@ impl CalyxRecord {
         }
     }
 
+    /// Saccadion 16 Self-Play Hard-Negative Constructor: stores the exact TOP-3 hardest rival moves
+    /// (from search/policy ranking) instead of 3 random legal moves for laser-sharp Policy training!
+    pub fn from_selfplay_hard_negs(
+        pos: &Position,
+        eval_cp_stm: f32,
+        outcome_stm: f32,
+        best_mv: Move,
+        hard_negs: &[Move],
+        depth: u8,
+    ) -> Self {
+        let mut dummy_rng = 0x5ACC_1616u64;
+        let mut rec = Self::from_position_with_legal(
+            pos,
+            &MoveList::new(),
+            eval_cp_stm,
+            Some(outcome_stm),
+            Some(best_mv),
+            depth,
+            false,
+            &mut dummy_rng,
+        );
+        // Re-blend WDL with 75% deep search eval + 25% real game outcome for TD-Leaf Self-Play!
+        let eval_wdl = cp_to_wdl_u16(eval_cp_stm.clamp(-2500.0, 2500.0));
+        let out_w = if outcome_stm > 0.75 {
+            [61603u16, 2621, 1311]
+        } else if outcome_stm < 0.25 {
+            [1311u16, 2621, 61603]
+        } else {
+            [5243u16, 55049, 5243]
+        };
+        for k in 0..3 {
+            rec.wdl_u16[k] = (0.75 * eval_wdl[k] as f32 + 0.25 * out_w[k] as f32).round() as u16;
+        }
+        let stm = pos.side_to_move;
+        let (_, mirror) = king_bucket(pos.king_square(stm), stm);
+        let mut filled = 0usize;
+        for &nmv in hard_negs {
+            if filled >= 3 {
+                break;
+            }
+            if nmv == best_mv || nmv.is_null() {
+                continue;
+            }
+            if let Some((_, pc)) = pos.piece_at(nmv.from_sq()) {
+                let fi = policy_sq_idx(stm, mirror, pc, nmv.from_sq());
+                let ti = policy_sq_idx(stm, mirror, pc, nmv.to_sq());
+                if fi == rec.best_from_idx && ti == rec.best_to_idx {
+                    continue;
+                }
+                rec.neg_from_idx[filled] = fi;
+                rec.neg_to_idx[filled] = ti;
+                filled += 1;
+            }
+        }
+        rec
+    }
+
     pub fn from_position(
         pos: &Position,
         eval_cp_stm: f32,

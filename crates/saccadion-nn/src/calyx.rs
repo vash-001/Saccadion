@@ -72,6 +72,14 @@ impl CalyxConfig {
         stacks: 8,
         policy_rank: 32,
     };
+    /// Saccadion 16 APEX30M (~27.8M params): Stockfish-17/18 scale capacity with APL ~8% sparsity!
+    pub const APEX30M: CalyxConfig = CalyxConfig {
+        acc_dim: 2048,
+        mbon_dim: 128,
+        h2_dim: 128,
+        stacks: 8,
+        policy_rank: 48,
+    };
     pub const TINY: CalyxConfig = CalyxConfig {
         acc_dim: 64,
         mbon_dim: 32,

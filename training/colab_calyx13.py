@@ -20,18 +20,21 @@ import shutil
 import subprocess
 import sys
 
-# ======================== SACCADION 13.5 STAGE-2 CONFIGURATION ========================
+# ======================== SACCADION 16.0 STAGE-3 CONFIGURATION ========================
 REPO_URL = "https://github.com/vash-001/Saccadion.git"
-CALYX_TIER = "pro"               # "pro" (N=1024, M=64, H=64, R=32) | "apex" (Stage 3: N=1536!)
-LICHESS_DEEP_POS = 16_000_000    # Stage 2: 16M UNIQUE Lichess CC0 Depth 20-60+ positions (~976 MB!)
-FISHTEST_GAMES = 30_000          # + ~3M Stockfish Fishtest DFRC/UHO positions (~185 MB!) => ~19M unique pos!
-VAL_POSITIONS = 150_000          # Strictly held-out Lichess Deep Eval validation set
-EPOCHS = 6                       # 6 epochs x 19M = 114M position-views (~13 min total; last 2 epochs STE-QAT!)
-BATCH_SIZE = 1024                # ~149,000 pos/s on Colab TPU!
+CALYX_TIER = "apex30m"           # "pro" (13.2M) | "apex" (19.8M) | "apex30m" (~27.8M Stockfish-scale!)
+LICHESS_DEEP_POS = 16_000_000    # Reuses cached 19.68M dataset on Drive in 0.0 seconds!
+FISHTEST_GAMES = 30_000
+VAL_POSITIONS = 150_000
+EPOCHS = 6                       # Gen 0: 6 epochs x 19.68M = 118M pos-views (last 3 epochs STE-QAT!)
+BATCH_SIZE = 1024
 LR_MUON = 3.0e-3
 LR_ADAMW = 1.2e-3
-APL_TARGET = 0.09                # Smoothly annealed to 9.0% active KCs (< 2.5 us AVX2 eval!)
-ENABLE_CPU_ARENA = True          # Live Multi-Engine Arena (Stockfish, Berserk, Weiss, FairySF, Fruit)
+APL_TARGET = 0.085               # 8.5% active KCs (ultra-fast AVX2 + deep sparsity!)
+SELFPLAY_GENERATIONS = 2         # Stage 3: Autonomous Pure-Rust 24-Thread Self-Play Evolution (Gen 1..2)!
+SELFPLAY_GAMES_PER_GEN = 1200    # 1,200 sharp Mikhail-Tal games (~100k Hard-Negative Top-3 Policy pos/gen!)
+SELFPLAY_NODES = 5000            # 5,000 nodes/move (~Depth 10-12 tactical self-play on 24 cores!)
+ENABLE_CPU_ARENA = True          # Live Multi-Engine Zero-Glitch Arena (Stockfish, Berserk, Weiss, FairySF)
 USE_GOOGLE_DRIVE = True
 # ======================================================================================
 
@@ -102,7 +105,8 @@ def main() -> None:
         _run([sys.executable, "-m", "pip", "install", "-q", "optax", "python-chess", "zstandard"])
         subprocess.run(["apt-get", "install", "-y", "-qq", "zstd"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx13_v7")
+    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx16_v1")
+    sacc13_bin = work_root / "target" / "release" / "saccadion13"
 
     train_pkg_root = str(work_root / "training")
     if train_pkg_root not in sys.path:
@@ -114,7 +118,12 @@ def main() -> None:
     from saccadion_tpu.calyx13 import Calyx13Config
     from saccadion_tpu.train_calyx13 import prepare_calyx13_dataset, train_calyx13
 
-    cfg = {"tiny": Calyx13Config.tiny, "pro": Calyx13Config.pro, "apex": Calyx13Config.apex}[CALYX_TIER]()
+    cfg = {
+        "tiny": Calyx13Config.tiny,
+        "pro": Calyx13Config.pro,
+        "apex": Calyx13Config.apex,
+        "apex30m": Calyx13Config.apex30m,
+    }[CALYX_TIER]()
     data_dir = persist_root / "data_calyx13_stage2_20m"
     train_sc13, val_sc13 = prepare_calyx13_dataset(
         out_dir=data_dir,
@@ -124,8 +133,8 @@ def main() -> None:
         val_positions=VAL_POSITIONS,
     )
 
-    ckpt_dir = persist_root / f"checkpoints_calyx15_v2_{CALYX_TIER}"
-    export_dir = persist_root / f"exports_calyx15_v2_{CALYX_TIER}"
+    ckpt_dir = persist_root / f"checkpoints_calyx16_{CALYX_TIER}"
+    export_dir = persist_root / f"exports_calyx16_{CALYX_TIER}"
     train_calyx13(
         cfg=cfg,
         train_sc13=train_sc13,
@@ -139,7 +148,42 @@ def main() -> None:
         apl_target=APL_TARGET,
         enable_cpu_arena=ENABLE_CPU_ARENA,
     )
-    print("\nSaccadion 13 Finished! Download your SACCALY1 weights from:")
+
+    # Stage 3: Autonomous Pure-Rust 24-Thread Self-Play Evolution Loop (Gen 1 -> Gen N)!
+    best_net = export_dir / "saccadion13_best.saccnet"
+    local_work = Path("/tmp/sacc16_sp") if Path("/tmp").exists() else (data_dir / "_sp")
+    local_work.mkdir(parents=True, exist_ok=True)
+    for gen in range(1, SELFPLAY_GENERATIONS + 1):
+        if not best_net.exists() or not sacc13_bin.exists():
+            break
+        sp_shard = data_dir / f"selfplay_gen{gen}.sc13"
+        print(f"\n================ STAGE 3 SELF-PLAY GENERATION {gen}/{SELFPLAY_GENERATIONS} ================")
+        _run([
+            str(sacc13_bin),
+            "--weights", str(best_net),
+            "selfplay",
+            "--out", str(sp_shard),
+            "--games", str(SELFPLAY_GAMES_PER_GEN),
+            "--nodes", str(SELFPLAY_NODES),
+            "--threads", str(os.cpu_count() or 8),
+        ])
+        if sp_shard.exists() and sp_shard.stat().st_size > 1024:
+            # Fine-tune on pure Hard-Negative Self-Play + 2x STE-QAT polish (closing Saccadion's own blind spots!)
+            train_calyx13(
+                cfg=cfg,
+                train_sc13=sp_shard,
+                val_sc13=val_sc13,
+                ckpt_dir=ckpt_dir,
+                export_dir=export_dir,
+                epochs=EPOCHS + gen * 2,
+                batch_size=min(BATCH_SIZE, 512),
+                lr_muon=LR_MUON * 0.25,
+                lr_adamw=LR_ADAMW * 0.25,
+                apl_target=APL_TARGET,
+                enable_cpu_arena=ENABLE_CPU_ARENA,
+            )
+
+    print("\nSaccadion 16 Finished! Download your SACCALY1 v2 weights from:")
     print(" ", export_dir / "saccadion13_best.saccnet")
 
 

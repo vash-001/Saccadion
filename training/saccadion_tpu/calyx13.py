@@ -58,6 +58,11 @@ class Calyx13Config:
     def apex(cls) -> "Calyx13Config":
         return cls(acc_dim=1536, mbon_dim=64, h2_dim=64, stacks=8, policy_rank=32)
 
+    @classmethod
+    def apex30m(cls) -> "Calyx13Config":
+        """Saccadion 16 APEX30M (~27.8M params): N=2048, M=128, H=128, R=48 with APL ~8% sparsity!"""
+        return cls(acc_dim=2048, mbon_dim=128, h2_dim=128, stacks=8, policy_rank=48)
+
 
 def _ste_round(x: Any) -> Any:
     return x + jax.lax.stop_gradient(jnp.round(x) - x)
