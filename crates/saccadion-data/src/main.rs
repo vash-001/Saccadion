@@ -626,6 +626,240 @@ fn run_shuffle_calyx(output: &Path, inputs: &[PathBuf]) {
     );
 }
 
+/// Ultra-fast zero-allocation scanner for Lichess `lichess_db_eval.jsonl` lines:
+/// `{"fen":"...","evals":[{"pvs":[{"cp":25,"line":"e2e4 ..."}],"knodes":...,"depth":36}, ...]}`
+/// Returns `(fen, cp_stm, best_uci, depth)` for the deepest eval >= `min_depth`.
+fn parse_lichess_jsonl_line(line: &str, min_depth: u8) -> Option<(&str, f32, &str, u8)> {
+    let b = line.as_bytes();
+    let fen_key = b"\"fen\":\"";
+    let fen_pos = b.windows(fen_key.len()).position(|w| w == fen_key)? + fen_key.len();
+    let fen_end = b[fen_pos..].iter().position(|&c| c == b'"')? + fen_pos;
+    let fen = &line[fen_pos..fen_end];
+    let is_black = fen.contains(" b ");
+
+    // Scan each `"pvs":[` eval block to pick the highest `depth`
+    let mut best_depth: u8 = 0;
+    let mut best_cp_w: f32 = 0.0;
+    let mut best_uci: &str = "";
+    let mut found = false;
+
+    let mut cur = fen_end;
+    while cur < b.len() {
+        let pvs_key = b"\"pvs\":[";
+        let Some(rel) = b[cur..].windows(pvs_key.len()).position(|w| w == pvs_key) else {
+            break;
+        };
+        let pvs_start = cur + rel + pvs_key.len();
+        // Find end of this eval object (next `"pvs":[` or end of line)
+        let block_end = b[pvs_start..]
+            .windows(pvs_key.len())
+            .position(|w| w == pvs_key)
+            .map(|r| pvs_start + r)
+            .unwrap_or(b.len());
+        let blk = &b[pvs_start..block_end];
+        let blk_s = &line[pvs_start..block_end];
+
+        // Extract `"depth":<num>` inside this eval object
+        let d_key = b"\"depth\":";
+        if let Some(dp) = blk.windows(d_key.len()).position(|w| w == d_key) {
+            let mut i = dp + d_key.len();
+            while i < blk.len() && blk[i] == b' ' {
+                i += 1;
+            }
+            let d_start = i;
+            while i < blk.len() && blk[i].is_ascii_digit() {
+                i += 1;
+            }
+            if let Ok(d_val) = blk_s[d_start..i].parse::<u32>() {
+                let d_u8 = d_val.min(255) as u8;
+                if d_u8 >= min_depth && (!found || d_u8 > best_depth) {
+                    // Extract first PV's `"cp":` or `"mate":` and `"line":"<first_move>"`
+                    // Restrict to first PV object `{...}`
+                    let pv0_end = blk.iter().position(|&c| c == b'}').unwrap_or(blk.len());
+                    let pv0 = &blk[..pv0_end];
+                    let pv0_s = &blk_s[..pv0_end];
+
+                    let cp_opt = if let Some(cp_p) = pv0.windows(5).position(|w| w == b"\"cp\":") {
+                        let mut j = cp_p + 5;
+                        while j < pv0.len() && pv0[j] == b' ' { j += 1; }
+                        let s0 = j;
+                        if j < pv0.len() && (pv0[j] == b'-' || pv0[j] == b'+') { j += 1; }
+                        while j < pv0.len() && pv0[j].is_ascii_digit() { j += 1; }
+                        pv0_s[s0..j].parse::<f32>().ok()
+                    } else if let Some(mp) = pv0.windows(7).position(|w| w == b"\"mate\":") {
+                        let mut j = mp + 7;
+                        while j < pv0.len() && pv0[j] == b' ' { j += 1; }
+                        let s0 = j;
+                        if j < pv0.len() && (pv0[j] == b'-' || pv0[j] == b'+') { j += 1; }
+                        while j < pv0.len() && pv0[j].is_ascii_digit() { j += 1; }
+                        pv0_s[s0..j].parse::<i32>().ok().map(|m| if m > 0 { 2500.0 } else { -2500.0 })
+                    } else {
+                        None
+                    };
+
+                    if let Some(cp_w) = cp_opt {
+                        let mut uci = "";
+                        if let Some(lp) = pv0.windows(8).position(|w| w == b"\"line\":\"") {
+                            let l0 = lp + 8;
+                            let mut l1 = l0;
+                            while l1 < pv0.len() && pv0[l1] != b' ' && pv0[l1] != b'"' {
+                                l1 += 1;
+                            }
+                            uci = &pv0_s[l0..l1];
+                        }
+                        best_depth = d_u8;
+                        best_cp_w = cp_w;
+                        best_uci = uci;
+                        found = true;
+                    }
+                }
+            }
+        }
+        cur = block_end;
+    }
+
+    if !found {
+        return None;
+    }
+    let cp_stm = if is_black { -best_cp_w } else { best_cp_w };
+    Some((fen, cp_stm, best_uci, best_depth))
+}
+
+fn run_pack_calyx_jsonl_stdin(
+    train_out: &Path,
+    val_out: &Path,
+    val_target: usize,
+    train_target: usize,
+    min_depth: u8,
+) {
+    let t0 = Instant::now();
+    {
+        let mut warm = Position::startpos();
+        let mut wl = MoveList::new();
+        generate_legal(&mut warm, &mut wl);
+    }
+
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::with_capacity(8 << 20, stdin.lock());
+    let mut w_val = BufWriter::with_capacity(4 << 20, File::create(val_out).expect("create val.sc13"));
+    let mut w_tr = BufWriter::with_capacity(8 << 20, File::create(train_out).expect("create train.sc13"));
+    for w in [&mut w_val, &mut w_tr] {
+        w.write_all(&CALYX13_SHARD_MAGIC).expect("magic");
+        w.write_all(&1u32.to_le_bytes()).expect("ver");
+        w.write_all(&0u32.to_le_bytes()).expect("cnt");
+    }
+
+    let n_threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+    const BATCH_LINES: usize = 65_536;
+    let mut lines_buf: Vec<String> = Vec::with_capacity(BATCH_LINES);
+    let mut seen_lines: usize = 0;
+    let mut val_kept: usize = 0;
+    let mut tr_kept: usize = 0;
+    let mut next_log: usize = 500_000;
+    let mut chunk_id: u64 = 0;
+
+    while tr_kept < train_target || val_kept < val_target {
+        lines_buf.clear();
+        for _ in 0..BATCH_LINES {
+            let mut s = String::new();
+            match reader.read_line(&mut s) {
+                Ok(0) => break,
+                Ok(_) => lines_buf.push(s),
+                Err(_) => break,
+            }
+        }
+        if lines_buf.is_empty() {
+            break;
+        }
+        seen_lines += lines_buf.len();
+        chunk_id += 1;
+        let len = lines_buf.len();
+        let t_cnt = n_threads.min(len);
+        let per_t = (len + t_cnt - 1) / t_cnt;
+
+        let results: Vec<Vec<[u8; CALYX13_RECORD_BYTES]>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(t_cnt);
+            for (tid, slice) in lines_buf.chunks(per_t.max(1)).enumerate() {
+                let seed = 0x5ACC_1414_0000_0001u64
+                    .wrapping_add(chunk_id.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    .wrapping_add((tid as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                handles.push(scope.spawn(move || {
+                    let mut out_bytes: Vec<[u8; CALYX13_RECORD_BYTES]> = Vec::with_capacity(slice.len());
+                    let mut rng_s = seed;
+                    let mut legal = MoveList::new();
+                    for (li, line) in slice.iter().enumerate() {
+                        let Some((fen, cp_stm, best_uci, depth)) = parse_lichess_jsonl_line(line, min_depth) else {
+                            continue;
+                        };
+                        if cp_stm.abs() > 1200.0 && ((li + tid) % 5 != 0) {
+                            continue;
+                        }
+                        let Ok(mut pos) = Position::from_fen(fen) else { continue };
+                        if !is_valid_standard_position(&pos) { continue; }
+                        legal.clear();
+                        generate_legal(&mut pos, &mut legal);
+                        if legal.is_empty() { continue; }
+                        let best_mv = if !best_uci.is_empty() {
+                            match_uci_in_list(&legal, best_uci)
+                        } else {
+                            None
+                        };
+                        let rec = CalyxRecord::from_position_with_legal(
+                            &pos, &legal, cp_stm, None, best_mv, depth, true, &mut rng_s,
+                        );
+                        out_bytes.push(rec.to_bytes());
+                    }
+                    out_bytes
+                }));
+            }
+            handles.into_iter().map(|h| h.join().expect("jsonl worker")).collect()
+        });
+
+        for out_bytes in results {
+            for rec_b in out_bytes {
+                if val_kept < val_target {
+                    w_val.write_all(&rec_b).expect("write val");
+                    val_kept += 1;
+                } else if tr_kept < train_target {
+                    w_tr.write_all(&rec_b).expect("write tr");
+                    tr_kept += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if tr_kept + val_kept >= next_log {
+            let dt = t0.elapsed().as_secs_f64().max(1e-3);
+            println!(
+                "  [Rust {}T] Streamed {} JSONL -> packed {} Deep Eval ({:.0} pos/s, {:.1}s)",
+                n_threads, seen_lines, tr_kept + val_kept, (tr_kept + val_kept) as f64 / dt, dt
+            );
+            next_log += 500_000;
+        }
+    }
+
+    w_val.flush().expect("flush val");
+    w_tr.flush().expect("flush tr");
+    drop(w_val);
+    drop(w_tr);
+
+    use std::io::Seek;
+    for (p, cnt) in [(val_out, val_kept), (train_out, tr_kept)] {
+        let mut f_p = fs::OpenOptions::new().write(true).open(p).expect("reopen sc13");
+        f_p.seek(std::io::SeekFrom::Start(12)).expect("seek");
+        f_p.write_all(&(cnt as u32).to_le_bytes()).expect("patch");
+        f_p.flush().expect("flush");
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "Rust ({}T) packed train={} ({:.1} MB) + val={} ({:.1} MB) directly from Lichess JSONL in {:.2}s ({:.0} pos/s)!",
+        n_threads,
+        tr_kept, (tr_kept * CALYX13_RECORD_BYTES) as f64 / 1048576.0,
+        val_kept, (val_kept * CALYX13_RECORD_BYTES) as f64 / 1048576.0,
+        dt, (tr_kept + val_kept) as f64 / dt.max(1e-6)
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 4 {
@@ -635,6 +869,7 @@ fn main() {
         eprintln!("  saccadion-data predecode <out_cache_dir> <shard1.sacc> [shard2.sacc ...]");
         eprintln!("  saccadion-data pack-calyx-pgn <input.pgn> <output.sc13> [--max-games N]");
         eprintln!("  saccadion-data pack-calyx-tsv <input.tsv> <output.sc13>");
+        eprintln!("  saccadion-data pack-calyx-jsonl-stdin <train.sc13> <val.sc13> <val_cnt> <train_cnt> [min_depth]");
         eprintln!("  saccadion-data shuffle-calyx <output.sc13> <in1.sc13> [in2.sc13 ...]");
         std::process::exit(1);
     }
@@ -644,6 +879,15 @@ fn main() {
         let out_cache = Path::new(&args[2]);
         let shards: Vec<PathBuf> = args[3..].iter().map(PathBuf::from).collect();
         run_predecode(out_cache, &shards);
+        return;
+    }
+    if mode == "pack-calyx-jsonl-stdin" {
+        let train_out = Path::new(&args[2]);
+        let val_out = Path::new(&args[3]);
+        let val_cnt: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(150_000);
+        let tr_cnt: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(4_000_000);
+        let min_d: u8 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(20);
+        run_pack_calyx_jsonl_stdin(train_out, val_out, val_cnt, tr_cnt, min_d);
         return;
     }
     if mode == "pack-calyx-tsv" {
