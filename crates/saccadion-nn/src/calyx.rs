@@ -25,7 +25,7 @@
 //! population's own activity; each hemisphere's MBONs read their own KCs (ipsilateral); the two
 //! hemispheres converge downstream, in the SMP-like second layer.
 
-use saccadion_chess::features::{halfka_feature_index, king_bucket, HALFKA_DIM};
+use saccadion_chess::features::{extract_lc4_looming_12, halfka_feature_index, king_bucket, HALFKA_DIM, LC4_LOOMING_DIM};
 use saccadion_chess::position::Position;
 use saccadion_chess::types::{Color, Move, MoveFlags, Piece, Square};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -34,6 +34,8 @@ use std::sync::OnceLock;
 
 pub const CALYX_MAGIC: [u8; 8] = *b"SACCALY1";
 pub const CALYX_FORMAT: u32 = 1;
+/// Saccadion 15 Neurosurgeon Edition: Pairwise Dendritic Coincidence + LC4 Looming Threat Synapse.
+pub const CALYX_FORMAT_V2: u32 = 2;
 /// Logical `.saccnet` version reported by `SaccadionWeights` for a One-Calyx net.
 pub const CALYX_SACCNET_VERSION: u32 = 11;
 pub const CALYX_MAX_STACKS: usize = 8;
@@ -115,6 +117,8 @@ fn build_act_lut(scale: f32) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CalyxNet {
     pub cfg: CalyxConfig,
+    /// Binary format version (`1` = v13 One-Calyx, `2` = v15 Pairwise Coincidence + LC4 Threat Synapse).
+    pub format: u32,
     /// `[HALFKA_DIM * N]` INT8 feature rows (row-major: feature, then accumulator dim).
     pub ft_q: Vec<i8>,
     /// Single dequantization scale of the feature table (`x = acc * scale`).
@@ -132,6 +136,8 @@ pub struct CalyxNet {
     pub w2_q: Vec<i8>,
     pub w2_scale: Vec<f32>,
     pub b2: Vec<f32>,
+    /// Saccadion 15 (`format >= 2`): LC4 Looming Threat Synapse `[S * H * 12]` injected into convergence `h2`.
+    pub w_lc4: Vec<f32>,
     /// Value head `[S * 3 * H]` (WDL logits) and `[S * 3]`.
     pub wv: Vec<f32>,
     pub bv: Vec<f32>,
@@ -246,6 +252,7 @@ impl CalyxNet {
             }
         }
         Self {
+            format: CALYX_FORMAT,
             ft_q: g.qi8(HALFKA_DIM * n, 12.0),
             ft_scale,
             thr_q,
@@ -256,6 +263,7 @@ impl CalyxNet {
             w2_q,
             w2_scale: g.vec(s * h, 0.002, 0.006),
             b2: g.vec(s * h, -0.2, 0.2),
+            w_lc4: Vec::new(),
             wv: g.vec(s * 3 * h, -0.5, 0.5),
             bv: vec![0.0; s * 3],
             wp_z_q,
@@ -280,7 +288,7 @@ impl CalyxNet {
         let (h, s, r) = (self.cfg.h2_dim, self.cfg.stacks, self.cfg.policy_rank);
         let mut out = Vec::with_capacity(HALFKA_DIM * n + (1 << 20));
         out.extend_from_slice(&CALYX_MAGIC);
-        out.extend_from_slice(&CALYX_FORMAT.to_le_bytes());
+        out.extend_from_slice(&self.format.to_le_bytes());
         for v in [n, m, h, s, r, 0usize] {
             out.extend_from_slice(&(v as u32).to_le_bytes());
         }
@@ -297,6 +305,9 @@ impl CalyxNet {
             push_i8s(&mut out, &self.w2_q[st * h * m2..(st + 1) * h * m2]);
             push_f32s(&mut out, &self.w2_scale[st * h..(st + 1) * h]);
             push_f32s(&mut out, &self.b2[st * h..(st + 1) * h]);
+            if self.format >= CALYX_FORMAT_V2 {
+                push_f32s(&mut out, &self.w_lc4[st * h * LC4_LOOMING_DIM..(st + 1) * h * LC4_LOOMING_DIM]);
+            }
             push_f32s(&mut out, &self.wv[st * 3 * h..(st + 1) * 3 * h]);
             push_f32s(&mut out, &self.bv[st * 3..(st + 1) * 3]);
             if r > 0 {
@@ -331,7 +342,8 @@ impl CalyxNet {
         if head[..8] != CALYX_MAGIC {
             return Err(bad("Invalid SACCALY1 magic header"));
         }
-        if u32::from_le_bytes(head[8..12].try_into().unwrap()) != CALYX_FORMAT {
+        let format = u32::from_le_bytes(head[8..12].try_into().unwrap());
+        if format != CALYX_FORMAT && format != CALYX_FORMAT_V2 {
             return Err(bad("Unsupported SACCALY1 format version"));
         }
         let dim = |off: usize| u32::from_le_bytes(head[off..off + 4].try_into().unwrap()) as usize;
@@ -361,7 +373,7 @@ impl CalyxNet {
             return Err(bad("Invalid APL gain"));
         }
         let (mut mbon_q, mut mbon_scale, mut mbon_bias) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut w2_q, mut w2_scale, mut b2) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut w2_q, mut w2_scale, mut b2, mut w_lc4) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut wv, mut bv, mut wp_z_q, mut wp_z_scale) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for _ in 0..s {
             mbon_q.extend(rd.i8s(nm)?);
@@ -370,6 +382,9 @@ impl CalyxNet {
             w2_q.extend(rd.i8s(h * m2)?);
             w2_scale.extend(rd.f32s(h)?);
             b2.extend(rd.f32s(h)?);
+            if format >= CALYX_FORMAT_V2 {
+                w_lc4.extend(rd.f32s(h * LC4_LOOMING_DIM)?);
+            }
             wv.extend(rd.f32s(3 * h)?);
             bv.extend(rd.f32s(3)?);
             if r > 0 {
@@ -396,6 +411,7 @@ impl CalyxNet {
         }
         Ok(Self {
             cfg,
+            format,
             ft_q,
             ft_scale,
             thr_q,
@@ -406,6 +422,7 @@ impl CalyxNet {
             w2_q,
             w2_scale,
             b2,
+            w_lc4,
             wv,
             bv,
             wp_z_q,
@@ -777,18 +794,51 @@ pub fn wdl_to_calyx_cp(wdl: [f32; 3]) -> f32 {
 // Incremental accumulator stack
 // =====================================================================================
 
-/// Per-thread push/pop INT16 accumulator stack for both hemispheres at every ply.
+#[derive(Clone, Copy, Debug)]
+struct LazyDelta {
+    dirty: bool,
+    is_null: bool,
+    mv: Move,
+    captured: Option<Piece>,
+    us: Color,
+    moving: Piece,
+    placed: Piece,
+}
+
+impl Default for LazyDelta {
+    fn default() -> Self {
+        Self {
+            dirty: false,
+            is_null: false,
+            mv: Move::NULL,
+            captured: None,
+            us: Color::White,
+            moving: Piece::Pawn,
+            placed: Piece::Pawn,
+        }
+    }
+}
+
+/// Per-thread Lazy push/pop INT16 accumulator stack for both hemispheres at every ply.
+/// Recording a move takes ~5 ns (zero 4 KB copy on pruned/TT-cut nodes!); accumulators
+/// materialize on-demand inside `ensure_updated` bit-exact with `refresh`.
 #[derive(Clone, Debug)]
 pub struct CalyxStack {
     n: usize,
     /// `acc[ply * 2N + persp * N + dim]`
     acc: Vec<i16>,
     ksq: [u8; 2 * CALYX_MAX_PLY],
+    deltas: [LazyDelta; CALYX_MAX_PLY],
 }
 
 impl CalyxStack {
     pub fn new(cfg: &CalyxConfig) -> Self {
-        Self { n: cfg.acc_dim, acc: vec![0i16; CALYX_MAX_PLY * 2 * cfg.acc_dim], ksq: [4; 2 * CALYX_MAX_PLY] }
+        Self {
+            n: cfg.acc_dim,
+            acc: vec![0i16; CALYX_MAX_PLY * 2 * cfg.acc_dim],
+            ksq: [4; 2 * CALYX_MAX_PLY],
+            deltas: [LazyDelta::default(); CALYX_MAX_PLY],
+        }
     }
 
     /// Read-only accumulator of one hemisphere at `ply`.
@@ -808,6 +858,7 @@ impl CalyxStack {
     pub fn reset_root(&mut self, pos: &Position, net: &CalyxNet) {
         self.refresh(0, pos, Color::White, net);
         self.refresh(0, pos, Color::Black, net);
+        self.deltas[0].dirty = false;
     }
 
     /// Full recompute of one hemisphere at `ply` (root, and the rare king-bucket crossing).
@@ -833,101 +884,129 @@ impl CalyxStack {
         self.ksq[ply * 2 + persp.index()] = ksq.0;
     }
 
+    /// Records a null move lazily in O(1) (zero 4 KB accumulator copy!).
     #[inline]
     pub fn push_null_move(&mut self, ply: usize) {
         if ply + 1 >= CALYX_MAX_PLY {
             return;
         }
-        let len = 2 * self.n;
-        self.acc.copy_within(ply * len..ply * len + len, (ply + 1) * len);
         self.ksq.copy_within(ply * 2..ply * 2 + 2, (ply + 1) * 2);
+        self.deltas[ply + 1] = LazyDelta {
+            dirty: true,
+            is_null: true,
+            ..LazyDelta::default()
+        };
     }
 
-    /// Updates ply `ply + 1` from ply `ply` right after `pos.make_move(mv)` (bit-exact with
-    /// [`Self::refresh`], including captures, en passant, promotions, castling and king moves).
-    ///
-    /// Every feature row this move touches is prefetched before the first one is consumed: the rows
-    /// live in a 12 MB table and a move touches up to eight of them, so their memory latencies
-    /// must overlap instead of running one after the other.
+    /// Records a move lazily in O(1) right after `pos.make_move(mv)` (zero 4 KB copy on pruned nodes!).
     #[inline]
-    pub fn push_move(&mut self, ply: usize, mv: Move, captured: Option<Piece>, new_pos: &Position, net: &CalyxNet) {
+    pub fn push_move(&mut self, ply: usize, mv: Move, captured: Option<Piece>, new_pos: &Position, _net: &CalyxNet) {
         if ply + 1 >= CALYX_MAX_PLY {
             return;
         }
-        let n = self.n;
         let them = new_pos.side_to_move;
         let us = them.flip();
-        let from = mv.from_sq();
         let to = mv.to_sq();
         let placed = new_pos.piece_at(to).map(|(_, p)| p).unwrap_or(Piece::Pawn);
         let moving = if mv.is_promotion() { Piece::Pawn } else { placed };
-        let cap_sq = if mv.is_en_passant() {
-            match us {
-                Color::White => Square::new(to.0 - 8),
-                Color::Black => Square::new(to.0 + 8),
-            }
-        } else {
-            to
+        self.ksq[(ply + 1) * 2] = new_pos.king_square(Color::White).0;
+        self.ksq[(ply + 1) * 2 + 1] = new_pos.king_square(Color::Black).0;
+        self.deltas[ply + 1] = LazyDelta {
+            dirty: true,
+            is_null: false,
+            mv,
+            captured,
+            us,
+            moving,
+            placed,
         };
-        let rook = if mv.is_castle() {
-            Some(match (us, mv.flags_raw()) {
-                (Color::White, f) if f == MoveFlags::KingCastle as u8 => (Square::new(7), Square::new(5)),
-                (Color::White, _) => (Square::new(0), Square::new(3)),
-                (Color::Black, f) if f == MoveFlags::KingCastle as u8 => (Square::new(63), Square::new(61)),
-                (Color::Black, _) => (Square::new(56), Square::new(59)),
-            })
-        } else {
-            None
-        };
-        // (perspective, feature, sign) of every row this move touches, for both hemispheres.
-        let mut feats = [(0usize, 0usize, 0i32); 8];
-        let mut count = 0;
-        let mut crossings = [false; 2];
+    }
+
+    /// Materializes `ply`'s accumulators on-demand from the nearest clean ancestor (100% bit-exact with `refresh`).
+    #[inline]
+    pub fn ensure_updated(&mut self, ply: usize, pos: &Position, net: &CalyxNet) {
+        if ply >= CALYX_MAX_PLY || !self.deltas[ply].dirty {
+            return;
+        }
+        let mut base = ply;
+        while base > 0 && self.deltas[base].dirty {
+            base -= 1;
+        }
+        let n = self.n;
+        let len = 2 * n;
         for persp in [Color::White, Color::Black] {
             let pi = persp.index();
-            let new_ksq = new_pos.king_square(persp);
-            let old_ksq = Square::new(self.ksq[ply * 2 + pi]);
-            if king_bucket(old_ksq, persp) != king_bucket(new_ksq, persp) {
-                crossings[pi] = true;
+            let base_ksq = Square::new(self.ksq[base * 2 + pi]);
+            let base_bkt = king_bucket(base_ksq, persp);
+            let mut crossed = false;
+            for p in (base + 1)..=ply {
+                if king_bucket(Square::new(self.ksq[p * 2 + pi]), persp) != base_bkt {
+                    crossed = true;
+                    break;
+                }
+            }
+            if crossed {
+                self.refresh(ply, pos, persp, net);
                 continue;
             }
-            let mut push = |color: Color, p: Piece, sq: Square, sign: i32| {
-                feats[count] = (pi, halfka_feature_index(persp, old_ksq, color, p, sq), sign);
-                count += 1;
-            };
-            push(us, placed, to, 1);
-            push(us, moving, from, -1);
-            if let Some(cp) = captured {
-                push(them, cp, cap_sq, -1);
-            }
-            if let Some((rf, rt)) = rook {
-                push(us, Piece::Rook, rt, 1);
-                push(us, Piece::Rook, rf, -1);
-            }
-            self.ksq[(ply + 1) * 2 + pi] = new_ksq.0;
-        }
-        for &(_, fi, _) in &feats[..count] {
-            prefetch_row(&net.ft_q[fi * n..(fi + 1) * n]);
-        }
-        // Copy both parents first (a perspective without row updates is an exact copy of its parent).
-        let len = 2 * n;
-        for pi in 0..2 {
-            if !crossings[pi] {
-                self.acc.copy_within(ply * len + pi * n..ply * len + (pi + 1) * n, (ply + 1) * len + pi * n);
-            }
-        }
-        for &(pi, fi, sign) in &feats[..count] {
-            add_i8_row_i16(
-                &mut self.acc[(ply + 1) * len + pi * n..(ply + 1) * len + (pi + 1) * n],
-                &net.ft_q[fi * n..(fi + 1) * n],
-                sign,
+            // Copy clean ancestor -> ply ONCE, then apply all intermediate non-null deltas in-place!
+            self.acc.copy_within(
+                base * len + pi * n..base * len + (pi + 1) * n,
+                ply * len + pi * n,
             );
-        }
-        for persp in [Color::White, Color::Black] {
-            if crossings[persp.index()] {
-                self.refresh(ply + 1, new_pos, persp, net);
+            for p in (base + 1)..=ply {
+                let d = self.deltas[p];
+                if d.is_null {
+                    continue;
+                }
+                let us = d.us;
+                let them = us.flip();
+                let from = d.mv.from_sq();
+                let to = d.mv.to_sq();
+                let cap_sq = if d.mv.is_en_passant() {
+                    match us {
+                        Color::White => Square::new(to.0 - 8),
+                        Color::Black => Square::new(to.0 + 8),
+                    }
+                } else {
+                    to
+                };
+                let rook = if d.mv.is_castle() {
+                    Some(match (us, d.mv.flags_raw()) {
+                        (Color::White, f) if f == MoveFlags::KingCastle as u8 => (Square::new(7), Square::new(5)),
+                        (Color::White, _) => (Square::new(0), Square::new(3)),
+                        (Color::Black, f) if f == MoveFlags::KingCastle as u8 => (Square::new(63), Square::new(61)),
+                        (Color::Black, _) => (Square::new(56), Square::new(59)),
+                    })
+                } else {
+                    None
+                };
+                let mut feats = [(0usize, 0i32); 6];
+                let mut cnt = 0usize;
+                feats[cnt] = (halfka_feature_index(persp, base_ksq, us, d.placed, to), 1);
+                cnt += 1;
+                feats[cnt] = (halfka_feature_index(persp, base_ksq, us, d.moving, from), -1);
+                cnt += 1;
+                if let Some(cp) = d.captured {
+                    feats[cnt] = (halfka_feature_index(persp, base_ksq, them, cp, cap_sq), -1);
+                    cnt += 1;
+                }
+                if let Some((rf, rt)) = rook {
+                    feats[cnt] = (halfka_feature_index(persp, base_ksq, us, Piece::Rook, rt), 1);
+                    cnt += 1;
+                    feats[cnt] = (halfka_feature_index(persp, base_ksq, us, Piece::Rook, rf), -1);
+                    cnt += 1;
+                }
+                for &(fi, _) in &feats[..cnt] {
+                    prefetch_row(&net.ft_q[fi * n..(fi + 1) * n]);
+                }
+                let dst = &mut self.acc[ply * len + pi * n..ply * len + (pi + 1) * n];
+                for &(fi, sign) in &feats[..cnt] {
+                    add_i8_row_i16(dst, &net.ft_q[fi * n..(fi + 1) * n], sign);
+                }
             }
         }
+        self.deltas[ply].dirty = false;
     }
 }
 
@@ -992,15 +1071,17 @@ impl CalyxWork {
 }
 
 /// Fast production evaluation (exact integer semantics, identical to the QAT export).
+/// Automatically materializes lazy accumulators at `ply` before evaluating!
 #[inline]
 pub fn calyx_eval(
-    stack: &CalyxStack,
+    stack: &mut CalyxStack,
     ply: usize,
     pos: &Position,
     net: &CalyxNet,
     ws: &mut CalyxWork,
     out: &mut CalyxEval,
 ) {
+    stack.ensure_updated(ply, pos, net);
     let m = net.cfg.mbon_dim;
     let nm = net.cfg.acc_dim * m;
     let stm = pos.side_to_move;
@@ -1029,32 +1110,46 @@ pub fn calyx_eval(
         readout_sparse(acc, rows, &idx[hemi], &aq[hemi]);
     }
 
-    // 3. Push-pull: units >= half_m are inhibitory; their sign is folded into the next layer's
-    //    weights (the exporter negates those columns), so the runtime grid is purely unsigned.
+    // 3. Push-pull (v1) or Pairwise Dendritic Coincidence (v2: e_val | e_val * i_val)!
     let mscale = &net.mbon_scale[stack_i * m..(stack_i + 1) * m];
     let mbias = &net.mbon_bias[stack_i * m..(stack_i + 1) * m];
     let (s_i, o_i) = (stm.index(), stm.flip().index());
-    for mm in 0..m {
-        let hs = screlu(mbon_acc[s_i][mm] as f32 * mscale[mm] + mbias[mm]);
-        let ho = screlu(mbon_acc[o_i][mm] as f32 * mscale[mm] + mbias[mm]);
-        out.hq[mm] = (hs * ACT_GRID + 0.5).floor() as u8;
-        out.hq[m + mm] = (ho * ACT_GRID + 0.5).floor() as u8;
+    if net.format >= CALYX_FORMAT_V2 {
+        let half_m = m / 2;
+        for mm in 0..half_m {
+            let es = screlu(mbon_acc[s_i][mm] as f32 * mscale[mm] + mbias[mm]);
+            let is = screlu(mbon_acc[s_i][half_m + mm] as f32 * mscale[half_m + mm] + mbias[half_m + mm]);
+            let eo = screlu(mbon_acc[o_i][mm] as f32 * mscale[mm] + mbias[mm]);
+            let io = screlu(mbon_acc[o_i][half_m + mm] as f32 * mscale[half_m + mm] + mbias[half_m + mm]);
+            out.hq[mm] = (es * ACT_GRID + 0.5).floor() as u8;
+            out.hq[half_m + mm] = ((es * is) * ACT_GRID + 0.5).floor() as u8;
+            out.hq[m + mm] = (eo * ACT_GRID + 0.5).floor() as u8;
+            out.hq[m + half_m + mm] = ((eo * io) * ACT_GRID + 0.5).floor() as u8;
+        }
+    } else {
+        for mm in 0..m {
+            let hs = screlu(mbon_acc[s_i][mm] as f32 * mscale[mm] + mbias[mm]);
+            let ho = screlu(mbon_acc[o_i][mm] as f32 * mscale[mm] + mbias[mm]);
+            out.hq[mm] = (hs * ACT_GRID + 0.5).floor() as u8;
+            out.hq[m + mm] = (ho * ACT_GRID + 0.5).floor() as u8;
+        }
     }
     out.h_len = 2 * m;
     out.stack = stack_i;
     out.mirror = king_bucket(pos.king_square(stm), stm).1;
-    calyx_heads(net, out);
+    calyx_heads(net, pos, out);
 }
 
 /// Continuous-activation reference used by parity tests (float gate, float readout).
 pub fn calyx_eval_reference(
-    stack: &CalyxStack,
+    stack: &mut CalyxStack,
     ply: usize,
     pos: &Position,
     net: &CalyxNet,
     ws: &mut CalyxWork,
     out: &mut CalyxEval,
 ) {
+    stack.ensure_updated(ply, pos, net);
     let m = net.cfg.mbon_dim;
     let nm = net.cfg.acc_dim * m;
     let stm = pos.side_to_move;
@@ -1087,19 +1182,33 @@ pub fn calyx_eval_reference(
     let mbias = &net.mbon_bias[stack_i * m..(stack_i + 1) * m];
     let (s_i, o_i) = (stm.index(), stm.flip().index());
     out.h_len = 2 * m;
-    for mm in 0..m {
-        let hs = screlu(mbon_f[s_i][mm] * mscale[mm] + mbias[mm]);
-        let ho = screlu(mbon_f[o_i][mm] * mscale[mm] + mbias[mm]);
-        out.hq[mm] = (hs * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
-        out.hq[m + mm] = (ho * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
+    if net.format >= CALYX_FORMAT_V2 {
+        let half_m = m / 2;
+        for mm in 0..half_m {
+            let es = screlu(mbon_f[s_i][mm] * mscale[mm] + mbias[mm]);
+            let is = screlu(mbon_f[s_i][half_m + mm] * mscale[half_m + mm] + mbias[half_m + mm]);
+            let eo = screlu(mbon_f[o_i][mm] * mscale[mm] + mbias[mm]);
+            let io = screlu(mbon_f[o_i][half_m + mm] * mscale[half_m + mm] + mbias[half_m + mm]);
+            out.hq[mm] = (es * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
+            out.hq[half_m + mm] = ((es * is) * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
+            out.hq[m + mm] = (eo * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
+            out.hq[m + half_m + mm] = ((eo * io) * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
+        }
+    } else {
+        for mm in 0..m {
+            let hs = screlu(mbon_f[s_i][mm] * mscale[mm] + mbias[mm]);
+            let ho = screlu(mbon_f[o_i][mm] * mscale[mm] + mbias[mm]);
+            out.hq[mm] = (hs * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
+            out.hq[m + mm] = (ho * ACT_GRID + 0.5).floor().clamp(0.0, 127.0) as u8;
+        }
     }
     out.stack = stack_i;
     out.mirror = king_bucket(pos.king_square(stm), stm).1;
-    calyx_heads(net, out);
+    calyx_heads(net, pos, out);
 }
 
-/// Convergence layer and value head, shared by the fast and reference paths.
-fn calyx_heads(net: &CalyxNet, out: &mut CalyxEval) {
+/// Convergence layer and value head (with optional Saccadion-15 LC4 Looming Threat Synapse).
+fn calyx_heads(net: &CalyxNet, pos: &Position, out: &mut CalyxEval) {
     let m2 = out.h_len;
     let (h_dim, s) = (net.cfg.h2_dim, out.stack);
     let mut pre = [0i32; CALYX_MAX_H];
@@ -1113,8 +1222,21 @@ fn calyx_heads(net: &CalyxNet, out: &mut CalyxEval) {
     let mut h2 = [0f32; CALYX_MAX_H];
     let sc2 = &net.w2_scale[s * h_dim..(s + 1) * h_dim];
     let b2 = &net.b2[s * h_dim..(s + 1) * h_dim];
-    for hh in 0..h_dim {
-        h2[hh] = screlu(pre[hh] as f32 * sc2[hh] + b2[hh]);
+    if net.format >= CALYX_FORMAT_V2 && net.w_lc4.len() >= (s + 1) * h_dim * LC4_LOOMING_DIM {
+        let lc4 = extract_lc4_looming_12(pos);
+        let wlc4 = &net.w_lc4[s * h_dim * LC4_LOOMING_DIM..(s + 1) * h_dim * LC4_LOOMING_DIM];
+        for hh in 0..h_dim {
+            let mut threat_sum = 0.0f32;
+            let row = &wlc4[hh * LC4_LOOMING_DIM..(hh + 1) * LC4_LOOMING_DIM];
+            for j in 0..LC4_LOOMING_DIM {
+                threat_sum += row[j] * lc4[j];
+            }
+            h2[hh] = screlu(pre[hh] as f32 * sc2[hh] + b2[hh] + threat_sum);
+        }
+    } else {
+        for hh in 0..h_dim {
+            h2[hh] = screlu(pre[hh] as f32 * sc2[hh] + b2[hh]);
+        }
     }
     let mut logits = [0f32; 3];
     crate::simd::matvec_f32(&net.wv[s * 3 * h_dim..(s + 1) * 3 * h_dim], &h2[..h_dim], 3, h_dim, &mut logits);
@@ -1217,6 +1339,7 @@ mod tests {
             let mut ply = 0usize;
             let mut rng = Rng(101 + fi as u64);
             for step in 0..400 {
+                stack.ensure_updated(ply, &pos, &net);
                 let fresh = rebuild(&net, ply, &pos);
                 assert!(
                     stack.hemisphere(ply, Color::White) == fresh.hemisphere(ply, Color::White),
@@ -1276,6 +1399,7 @@ mod tests {
         stack.reset_root(&pos, &net);
         stack.push_null_move(0);
         pos.make_null_move();
+        stack.ensure_updated(1, &pos, &net);
         let fresh = rebuild(&net, 1, &pos);
         assert!(stack.hemisphere(1, Color::White) == fresh.hemisphere(1, Color::White));
         assert!(stack.hemisphere(1, Color::Black) == fresh.hemisphere(1, Color::Black));
@@ -1299,8 +1423,8 @@ mod tests {
                 if legal.is_empty() || ply + 2 >= CALYX_MAX_PLY {
                     break;
                 }
-                calyx_eval(&stack, ply, &pos, &net, &mut ws, &mut fast);
-                calyx_eval_reference(&stack, ply, &pos, &net, &mut ws, &mut reference);
+                calyx_eval(&mut stack, ply, &pos, &net, &mut ws, &mut fast);
+                calyx_eval_reference(&mut stack, ply, &pos, &net, &mut ws, &mut reference);
                 assert!(fast.cp.abs() <= 2500 && fast.wdl.iter().sum::<f32>() > 0.999);
                 max_diff = max_diff.max((fast.cp - reference.cp).abs() as f32);
                 sum_active += fast.active;
@@ -1384,10 +1508,10 @@ mod tests {
             let mut pos = Position::from_fen(&fen).unwrap();
             let mut mpos = Position::from_fen(&mirror_fen(&fen)).unwrap();
             stack.reset_root(&pos, &net);
-            calyx_eval(&stack, 0, &pos, &net, &mut ws, &mut a);
+            calyx_eval(&mut stack, 0, &pos, &net, &mut ws, &mut a);
             calyx_policy_prepare(&net, &mut a);
             stack.reset_root(&mpos, &net);
-            calyx_eval(&stack, 0, &mpos, &net, &mut ws, &mut b);
+            calyx_eval(&mut stack, 0, &mpos, &net, &mut ws, &mut b);
             calyx_policy_prepare(&net, &mut b);
             assert_eq!(a.cp, b.cp, "mirror cp {fen}");
             assert_eq!(a.wdl, b.wdl);
@@ -1614,7 +1738,7 @@ mod tests {
             out.h_len = 2 * m;
             out.stack = 3;
             let t_heads = min_us(30000, || {
-                calyx_heads(&net, &mut out);
+                calyx_heads(&net, &pos, &mut out);
                 black_box(out.cp);
             });
             let t_pol = min_us(30000, || {

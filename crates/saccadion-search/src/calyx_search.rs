@@ -161,6 +161,9 @@ struct Worker {
     cap_hist: Box<[[[i32; 6]; 64]; 12]>,
     corr_pawn: Vec<[i32; 2]>,
     corr_np: [Vec<[i32; 2]>; 2],
+    /// Saccadion 15 Multi-Lobe γ-Lobe Online Working Memory: Continuation & Regime Correction!
+    corr_cont: Vec<[i32; 2]>,
+    corr_regime: Vec<[i32; 2]>,
     moved: [u16; MAX_PLY],
     prev_moves: [Move; MAX_PLY],
     static_evals: [i32; MAX_PLY],
@@ -235,6 +238,8 @@ impl Worker {
             cap_hist: Box::new([[[0; 6]; 64]; 12]),
             corr_pawn: vec![[0; 2]; CORR_SIZE],
             corr_np: [vec![[0; 2]; CORR_SIZE], vec![[0; 2]; CORR_SIZE]],
+            corr_cont: vec![[0; 2]; CORR_SIZE],
+            corr_regime: vec![[0; 2]; CORR_SIZE],
             moved: [u16::MAX; MAX_PLY],
             prev_moves: [Move::NULL; MAX_PLY],
             static_evals: [0; MAX_PLY],
@@ -273,6 +278,8 @@ impl Worker {
         for c in self.corr_np.iter_mut() {
             c.fill([0; 2]);
         }
+        self.corr_cont.fill([0; 2]);
+        self.corr_regime.fill([0; 2]);
     }
 
     /// Counts a node; aborts on `stop`, the node limit or the deadline (checked every 1024 nodes).
@@ -302,7 +309,7 @@ impl Worker {
     /// The Calyx at `ply`: the only static evaluation in the engine (side-to-move frame),
     /// with optional root-color-signed Mikhail Tal WDL Sharpness in balanced positions.
     fn eval_calyx(&mut self, pos: &Position, ply: usize) -> i32 {
-        calyx_eval(&self.stack, ply, pos, &self.net, &mut self.work, &mut self.evals[ply]);
+        calyx_eval(&mut self.stack, ply, pos, &self.net, &mut self.work, &mut self.evals[ply]);
         let cp = self.evals[ply].cp;
         if self.tal_aggression > 0 && cp.abs() <= 140 {
             let sharpness = (1.0 - self.evals[ply].wdl[1]).clamp(0.0, 1.0);
@@ -321,23 +328,39 @@ impl Worker {
     }
 
     #[inline(always)]
-    fn correction(&self, pos: &Position) -> i32 {
+    fn corr_cont_idx(&self, pos: &Position, ply: usize) -> usize {
+        let pm = if ply > 0 { self.moved[ply - 1] as usize } else { 0 };
+        ((pm.wrapping_mul(131)) ^ (pos.pawn_hash as usize)) & CORR_MASK
+    }
+
+    #[inline(always)]
+    fn corr_regime_idx(&self, pos: &Position) -> usize {
+        let bkt = pos.calyx_regime_bucket() & 7;
+        ((bkt << 11) | (((pos.non_pawn_hash[0] ^ pos.non_pawn_hash[1]) as usize) & 0x7FF)) & CORR_MASK
+    }
+
+    #[inline(always)]
+    fn correction(&self, pos: &Position, ply: usize) -> i32 {
         let stm = pos.side_to_move.index();
         let pawn = self.corr_pawn[(pos.pawn_hash as usize) & CORR_MASK][stm];
         let np_w = self.corr_np[0][(pos.non_pawn_hash[0] as usize) & CORR_MASK][stm];
         let np_b = self.corr_np[1][(pos.non_pawn_hash[1] as usize) & CORR_MASK][stm];
-        ((pawn * 3 + np_w * 2 + np_b * 2) / 28).clamp(-160, 160)
+        let cont = self.corr_cont[self.corr_cont_idx(pos, ply)][stm];
+        let reg = self.corr_regime[self.corr_regime_idx(pos)][stm];
+        ((pawn * 3 + np_w * 2 + np_b * 2 + cont * 2 + reg * 2) / 40).clamp(-180, 180)
     }
 
     #[inline(always)]
-    fn corrected(&self, pos: &Position, raw: i32) -> i32 {
-        scale_endgame_eval(pos, (raw + self.correction(pos)).clamp(-2600, 2600))
+    fn corrected(&self, pos: &Position, ply: usize, raw: i32) -> i32 {
+        scale_endgame_eval(pos, (raw + self.correction(pos, ply)).clamp(-2600, 2600))
     }
 
-    fn update_correction(&mut self, pos: &Position, depth: i32, err_cp: i32) {
+    fn update_correction(&mut self, pos: &Position, ply: usize, depth: i32, err_cp: i32) {
         let stm = pos.side_to_move.index();
         let w = (depth * depth + 2 * depth + 1).min(128);
         let target = err_cp.clamp(-256, 256) * 4;
+        let cont_i = self.corr_cont_idx(pos, ply);
+        let reg_i = self.corr_regime_idx(pos);
         let upd = |slot: &mut i32| {
             let v = *slot;
             *slot = (v + ((target - v) * w) / 256).clamp(-1024, 1024);
@@ -345,6 +368,8 @@ impl Worker {
         upd(&mut self.corr_pawn[(pos.pawn_hash as usize) & CORR_MASK][stm]);
         upd(&mut self.corr_np[0][(pos.non_pawn_hash[0] as usize) & CORR_MASK][stm]);
         upd(&mut self.corr_np[1][(pos.non_pawn_hash[1] as usize) & CORR_MASK][stm]);
+        upd(&mut self.corr_cont[cont_i][stm]);
+        upd(&mut self.corr_regime[reg_i][stm]);
     }
 
     // ---------------------------------------------------------------- histories
@@ -630,7 +655,7 @@ impl Worker {
         let mut best_score = -INF;
         if !in_check {
             let raw = self.eval_calyx(pos, ply);
-            best_score = self.corrected(pos, raw);
+            best_score = self.corrected(pos, ply, raw);
             if best_score >= beta {
                 return best_score;
             }
@@ -781,7 +806,7 @@ impl Worker {
 
         // 2. Static evaluation: the Calyx, plus what the search has learned about its own errors.
         let raw_static_eval = self.eval_calyx(pos, ply);
-        let mut static_eval = self.corrected(pos, raw_static_eval);
+        let mut static_eval = self.corrected(pos, ply, raw_static_eval);
         if tt_bound != Bound::None && tt_value.abs() < MATE_THRESHOLD - 256 {
             // A TT bound is a better estimate of the true value than the static eval.
             match tt_bound {
@@ -1111,7 +1136,7 @@ impl Worker {
                 || (best_score >= beta && best_score > static_eval)
                 || (best_score > orig_alpha && best_score < beta);
             if quiet_best && usable {
-                self.update_correction(pos, depth, best_score - raw_static_eval);
+                self.update_correction(pos, ply, depth, best_score - raw_static_eval);
             }
         }
 
@@ -1226,7 +1251,7 @@ impl CalyxSearchEngine {
     pub fn evaluate(&mut self, pos: &Position) -> (i32, [f32; 3], usize, usize) {
         let m = self.main.as_mut().expect("main worker");
         m.stack.reset_root(pos, &m.net);
-        calyx_eval(&m.stack, 0, pos, &m.net, &mut m.work, &mut m.evals[0]);
+        calyx_eval(&mut m.stack, 0, pos, &m.net, &mut m.work, &mut m.evals[0]);
         (m.evals[0].cp, m.evals[0].wdl, m.evals[0].active, m.evals[0].stack)
     }
 
@@ -1234,7 +1259,7 @@ impl CalyxSearchEngine {
     pub fn policy(&mut self, pos: &Position, moves: &[Move]) -> Vec<(Move, f32)> {
         let m = self.main.as_mut().expect("main worker");
         m.stack.reset_root(pos, &m.net);
-        calyx_eval(&m.stack, 0, pos, &m.net, &mut m.work, &mut m.evals[0]);
+        calyx_eval(&mut m.stack, 0, pos, &m.net, &mut m.work, &mut m.evals[0]);
         calyx_policy_prepare(&m.net, &mut m.evals[0]);
         let mut out: Vec<(Move, f32)> = moves
             .iter()

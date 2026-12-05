@@ -102,7 +102,7 @@ def main() -> None:
         _run([sys.executable, "-m", "pip", "install", "-q", "optax", "python-chess", "zstandard"])
         subprocess.run(["apt-get", "install", "-y", "-qq", "zstd"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx13_v6")
+    packer = _ensure_calyx13_binaries(work_root, persist_root / "bin_calyx13_v7")
 
     train_pkg_root = str(work_root / "training")
     if train_pkg_root not in sys.path:

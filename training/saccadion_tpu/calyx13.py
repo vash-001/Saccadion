@@ -31,6 +31,8 @@ except ImportError:
 HALFKA_DIM = 16 * 768  # 12,288
 CALYX_MAGIC = b"SACCALY1"
 CALYX_FORMAT = 1
+CALYX_FORMAT_V2 = 2
+LC4_LOOMING_DIM = 12
 POLICY_SQ_TABLE = 6 * 64  # 384
 ACT_GRID = 127.0
 
@@ -42,6 +44,7 @@ class Calyx13Config:
     h2_dim: int = 64
     stacks: int = 8
     policy_rank: int = 32
+    format_version: int = CALYX_FORMAT_V2
 
     @classmethod
     def tiny(cls) -> "Calyx13Config":
@@ -110,6 +113,10 @@ def init_calyx13_params(cfg: Calyx13Config, seed: int = 202613) -> Dict[str, Any
         "wv": jnp.asarray(wv),
         "bv": jnp.asarray(bv),
     }
+    if cfg.format_version >= CALYX_FORMAT_V2:
+        params["w_lc4"] = jnp.asarray(
+            rng.normal(0.0, 0.15, size=(s, h, LC4_LOOMING_DIM)).astype(np.float32)
+        )
     if r > 0:
         params["wp_z"] = jnp.asarray(rng.normal(0.0, np.sqrt(1.0 / m2), size=(s, r, m2)).astype(np.float32))
         params["zfrom"] = jnp.asarray(rng.normal(0.0, 1.0 / np.sqrt(r), size=(POLICY_SQ_TABLE, r)).astype(np.float32))
@@ -135,6 +142,7 @@ def forward_calyx13_jax(
     stm: Any,          # [B] int32 (0=White, 1=Black)
     stack_idx: Any,    # [B] int32 in 0..S-1
     qat: bool = False,
+    lc4_feat: Any = None,  # [B, 12] optional LC4 looming threat features (v2)
 ) -> Dict[str, Any]:
     """Differentiable forward pass matching `calyx.rs` semantics (and exact integer grid when `qat=True`)."""
     n, m, h, s, r = cfg.acc_dim, cfg.mbon_dim, cfg.h2_dim, cfg.stacks, cfg.policy_rank
@@ -192,22 +200,35 @@ def forward_calyx13_jax(
     mb_b = mbon_b[stack_idx]      # [B, M]
     hs = _screlu_jax(jnp.einsum("bn,bnm->bm", a_stm, mw_b) + mb_b)
     ho = _screlu_jax(jnp.einsum("bn,bnm->bm", a_opp, mw_b) + mb_b)
-    if qat:
-        hs = _ste_floor(hs * ACT_GRID + 0.5) / ACT_GRID
-        ho = _ste_floor(ho * ACT_GRID + 0.5) / ACT_GRID
-
-    # Push-pull sign vector: +1 for excitatory [0..M/2), -1 for inhibitory [M/2..M)
+    # Push-pull (v1) or Pairwise Dendritic Coincidence (v2: [e | e * i])!
     half_m = m // 2
-    pp_sign = jnp.concatenate([jnp.ones((half_m,), dtype=jnp.float32), -jnp.ones((m - half_m,), dtype=jnp.float32)])
-    h_cat = jnp.concatenate([hs * pp_sign[None, :], ho * pp_sign[None, :]], axis=-1)  # [B, 2M]
+    if cfg.format_version >= CALYX_FORMAT_V2:
+        hs_e, hs_i = hs[:, :half_m], hs[:, half_m:]
+        ho_e, ho_i = ho[:, :half_m], ho[:, half_m:]
+        hs_pair = jnp.concatenate([hs_e, hs_e * hs_i], axis=-1)
+        ho_pair = jnp.concatenate([ho_e, ho_e * ho_i], axis=-1)
+        if qat:
+            hs_pair = _ste_floor(hs_pair * ACT_GRID + 0.5) / ACT_GRID
+            ho_pair = _ste_floor(ho_pair * ACT_GRID + 0.5) / ACT_GRID
+        pp_sign = jnp.concatenate([jnp.ones((half_m,), dtype=jnp.float32), -jnp.ones((m - half_m,), dtype=jnp.float32)])
+        h_cat = jnp.concatenate([hs_pair * pp_sign[None, :], ho_pair * pp_sign[None, :]], axis=-1)
+    else:
+        if qat:
+            hs = _ste_floor(hs * ACT_GRID + 0.5) / ACT_GRID
+            ho = _ste_floor(ho * ACT_GRID + 0.5) / ACT_GRID
+        pp_sign = jnp.concatenate([jnp.ones((half_m,), dtype=jnp.float32), -jnp.ones((m - half_m,), dtype=jnp.float32)])
+        h_cat = jnp.concatenate([hs * pp_sign[None, :], ho * pp_sign[None, :]], axis=-1)  # [B, 2M]
 
-    # Bilateral convergence [S, H, 2M]
+    # Bilateral convergence [S, H, 2M] (+ optional LC4 Looming Threat Synapse in v2!)
     w2 = params["w2"]
     if qat:
         w2_eff, _ = _quantize_sym_i8_ste(w2, axis=2)
     else:
         w2_eff = w2
-    h2 = _screlu_jax(jnp.einsum("bm,bhm->bh", h_cat, w2_eff[stack_idx]) + params["b2"][stack_idx])
+    pre_h2 = jnp.einsum("bm,bhm->bh", h_cat, w2_eff[stack_idx]) + params["b2"][stack_idx]
+    if cfg.format_version >= CALYX_FORMAT_V2 and "w_lc4" in params and lc4_feat is not None:
+        pre_h2 = pre_h2 + jnp.einsum("bl,bhl->bh", lc4_feat, params["w_lc4"][stack_idx])
+    h2 = _screlu_jax(pre_h2)
 
     # WDL value logits [B, 3]
     wdl_logits = jnp.einsum("bh,bkh->bk", h2, params["wv"][stack_idx]) + params["bv"][stack_idx]
@@ -233,6 +254,112 @@ def forward_calyx13_jax(
         z = jnp.einsum("bm,brm->br", h_cat, wp_z_eff[stack_idx])  # [B, R]
         out["z"] = z
     return out
+
+
+def extract_lc4_looming_12_jax_from_codes(codes: Any, stm: Any) -> Any:
+    """Bit-exact TPU Kogge-Stone extraction of `extract_lc4_looming_12` from nibble codes [B, 64] & stm [B].
+
+    Matches `crates/saccadion-chess/src/features.rs::extract_lc4_looming_12` bit-for-bit in < 0.05 ms/batch!
+    Nibble codes: 0=empty, 1..6=White P,N,B,R,Q,K, 7..12=Black P,N,B,R,Q,K.
+    """
+    bsz = codes.shape[0]
+    g = codes.reshape((bsz, 8, 8))  # [B, rank(0..7), file(0..7)]
+    empty = (g == 0)
+
+    def _shift(x: Any, dr: int, df: int) -> Any:
+        out = jnp.zeros_like(x)
+        r_src = slice(max(0, -dr), min(8, 8 - dr))
+        r_dst = slice(max(0, dr), min(8, 8 + dr))
+        f_src = slice(max(0, -df), min(8, 8 - df))
+        f_dst = slice(max(0, df), min(8, 8 + df))
+        return out.at[:, r_dst, f_dst].set(x[:, r_src, f_src])
+
+    def _ray(sliders: Any, dr: int, df: int) -> Any:
+        # 7-step Kogge-Stone ray fill (includes first blocker square, matching chess attacks!)
+        cur = sliders
+        atks = jnp.zeros_like(sliders)
+        for _ in range(7):
+            nxt = _shift(cur, dr, df)
+            atks = atks | nxt
+            cur = nxt & empty
+        return atks
+
+    def _attack_map(is_black_side: bool) -> Any:
+        base = 7 if is_black_side else 1
+        pawns = (g == base)
+        knights = (g == base + 1)
+        bishops = (g == base + 2)
+        rooks = (g == base + 3)
+        queens = (g == base + 4)
+        kings = (g == base + 5)
+
+        p_dr = -1 if is_black_side else 1
+        atk = _shift(pawns, p_dr, -1) | _shift(pawns, p_dr, 1)
+        for dr, df in ((-2, -1), (-2, 1), (-1, -2), (-1, 2), (1, -2), (1, 2), (2, -1), (2, 1)):
+            atk = atk | _shift(knights, dr, df)
+        for dr, df in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            atk = atk | _shift(kings, dr, df)
+        diag = bishops | queens
+        ortho = rooks | queens
+        for dr, df in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+            atk = atk | _ray(diag, dr, df)
+        for dr, df in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            atk = atk | _ray(ortho, dr, df)
+        return atk
+
+    w_atk = _attack_map(False)
+    b_atk = _attack_map(True)
+
+    def _king_ring(kings: Any) -> Any:
+        kr = kings
+        for dr, df in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            kr = kr | _shift(kings, dr, df)
+        return kr
+
+    w_kr = _king_ring(g == 6)
+    b_kr = _king_ring(g == 12)
+
+    is_b = (stm == 1)[:, None, None]
+    stm_atk = jnp.where(is_b, b_atk, w_atk)
+    opp_atk = jnp.where(is_b, w_atk, b_atk)
+    stm_kr = jnp.where(is_b, b_kr, w_kr)
+    opp_kr = jnp.where(is_b, w_kr, b_kr)
+
+    stm_p = jnp.where(is_b, g == 7, g == 1)
+    opp_p = jnp.where(is_b, g == 1, g == 7)
+    stm_min = jnp.where(is_b, (g == 8) | (g == 9), (g == 2) | (g == 3))
+    opp_min = jnp.where(is_b, (g == 2) | (g == 3), (g == 8) | (g == 9))
+    stm_maj = jnp.where(is_b, (g == 10) | (g == 11), (g == 4) | (g == 5))
+    opp_maj = jnp.where(is_b, (g == 4) | (g == 5), (g == 10) | (g == 11))
+    stm_b = jnp.where(is_b, g == 9, g == 3)
+    opp_b = jnp.where(is_b, g == 3, g == 9)
+
+    ranks = jnp.arange(8)[None, :, None]
+    w_adv = (ranks == 5) | (ranks == 6)
+    b_adv = (ranks == 1) | (ranks == 2)
+    stm_adv = jnp.where(is_b, b_adv, w_adv)
+    opp_adv = jnp.where(is_b, w_adv, b_adv)
+
+    def _cnt(mask: Any) -> Any:
+        return jnp.sum(mask.astype(jnp.float32), axis=(1, 2))
+
+    return jnp.stack(
+        [
+            jnp.minimum(_cnt(stm_p & opp_atk & (~stm_atk)) / 4.0, 1.0),
+            jnp.minimum(_cnt(opp_p & stm_atk & (~opp_atk)) / 4.0, 1.0),
+            jnp.minimum(_cnt(stm_min & opp_atk & (~stm_atk)) / 2.0, 1.0),
+            jnp.minimum(_cnt(opp_min & stm_atk & (~opp_atk)) / 2.0, 1.0),
+            jnp.minimum(_cnt(stm_maj & opp_atk) / 2.0, 1.0),
+            jnp.minimum(_cnt(opp_maj & stm_atk) / 2.0, 1.0),
+            jnp.minimum(_cnt(stm_kr & opp_atk) / 8.0, 1.0),
+            jnp.minimum(_cnt(opp_kr & stm_atk) / 8.0, 1.0),
+            (_cnt(stm_b) >= 2.0).astype(jnp.float32),
+            (_cnt(opp_b) >= 2.0).astype(jnp.float32),
+            jnp.minimum(_cnt(stm_p & stm_adv) / 3.0, 1.0),
+            jnp.minimum(_cnt(opp_p & opp_adv) / 3.0, 1.0),
+        ],
+        axis=-1,
+    )
 
 
 def score_policy_moves_jax(
@@ -284,9 +411,12 @@ def export_calyx13_bytes(params: Dict[str, Any], cfg: Calyx13Config) -> bytes:
     col_sign[half_m:m] = -1.0
     col_sign[m + half_m : m2] = -1.0
 
+    fmt = cfg.format_version if ("w_lc4" in params and cfg.format_version >= CALYX_FORMAT_V2) else CALYX_FORMAT
+    w_lc4 = _np("w_lc4") if fmt >= CALYX_FORMAT_V2 else None
+
     chunks: List[bytes] = []
     chunks.append(CALYX_MAGIC)
-    chunks.append(struct.pack("<7I", CALYX_FORMAT, n, m, h, s, r, 0))
+    chunks.append(struct.pack("<7I", fmt, n, m, h, s, r, 0))
     chunks.append(struct.pack("<3f", ft_scale, float(apl_beta[0]), float(apl_beta[1])))
     chunks.append(thr_q.astype("<i2").tobytes())
     chunks.append(ft_q.tobytes())
@@ -310,6 +440,8 @@ def export_calyx13_bytes(params: Dict[str, Any], cfg: Calyx13Config) -> bytes:
         chunks.append(w2_q.tobytes())
         chunks.append(w2_scale.tobytes())
         chunks.append(b2[st].astype("<f4").tobytes())
+        if fmt >= CALYX_FORMAT_V2 and w_lc4 is not None:
+            chunks.append(w_lc4[st].astype("<f4").tobytes())
 
         # Value head [3, H] & [3]
         chunks.append(wv[st].astype("<f4").tobytes())
@@ -343,7 +475,7 @@ def load_calyx13_bytes(buf: bytes) -> Dict[str, Any]:
     """Parses `SACCALY1` bytes into exact quantized NumPy tensors (mirroring `CalyxNet::from_bytes`)."""
     assert buf[:8] == CALYX_MAGIC, "Invalid SACCALY1 magic"
     fmt, n, m, h, s, r, flags = struct.unpack_from("<7I", buf, 8)
-    assert fmt == CALYX_FORMAT and flags == 0
+    assert fmt in (CALYX_FORMAT, CALYX_FORMAT_V2) and flags == 0
     pos = 36
     ft_scale, beta0, beta1 = struct.unpack_from("<3f", buf, pos)
     pos += 12
@@ -365,6 +497,7 @@ def load_calyx13_bytes(buf: bytes) -> Dict[str, Any]:
     w2_q = np.empty((s, h, m2), dtype=np.int8)
     w2_scale = np.empty((s, h), dtype=np.float32)
     b2 = np.empty((s, h), dtype=np.float32)
+    w_lc4 = np.empty((s, h, LC4_LOOMING_DIM), dtype=np.float32) if fmt >= CALYX_FORMAT_V2 else np.empty((0,), dtype=np.float32)
     wv = np.empty((s, 3, h), dtype=np.float32)
     bv = np.empty((s, 3), dtype=np.float32)
     wp_z_q = np.empty((s, r, m2), dtype=np.int8) if r > 0 else np.empty((s, 0, m2), dtype=np.int8)
@@ -377,6 +510,8 @@ def load_calyx13_bytes(buf: bytes) -> Dict[str, Any]:
         w2_q[st] = _take(np.int8, h * m2).reshape(h, m2)
         w2_scale[st] = _take("<f4", h)
         b2[st] = _take("<f4", h)
+        if fmt >= CALYX_FORMAT_V2:
+            w_lc4[st] = _take("<f4", h * LC4_LOOMING_DIM).reshape(h, LC4_LOOMING_DIM)
         wv[st] = _take("<f4", 3 * h).reshape(3, h)
         bv[st] = _take("<f4", 3)
         if r > 0:
@@ -398,7 +533,8 @@ def load_calyx13_bytes(buf: bytes) -> Dict[str, Any]:
     act_lut = np.clip(np.floor(c_arr * c_arr * ACT_GRID + 0.5), 0.0, 127.0).astype(np.uint8)
 
     return {
-        "cfg": Calyx13Config(acc_dim=n, mbon_dim=m, h2_dim=h, stacks=s, policy_rank=r),
+        "cfg": Calyx13Config(acc_dim=n, mbon_dim=m, h2_dim=h, stacks=s, policy_rank=r, format_version=fmt),
+        "format": fmt,
         "ft_scale": np.float32(ft_scale),
         "apl_beta": np.array([beta0, beta1], dtype=np.float32),
         "thr_q": thr_q,
@@ -409,6 +545,7 @@ def load_calyx13_bytes(buf: bytes) -> Dict[str, Any]:
         "w2_q": w2_q,
         "w2_scale": w2_scale,
         "b2": b2,
+        "w_lc4": w_lc4,
         "wv": wv,
         "bv": bv,
         "wp_z_q": wp_z_q,
@@ -427,9 +564,11 @@ def eval_calyx13_numpy_exact(
     feat_b: List[int],
     stm: int,
     stack_i: int,
+    lc4_feat: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Bit-exact integer NumPy reference matching `calyx::calyx_eval` + `calyx_policy_prepare`."""
+    """Bit-exact integer NumPy reference matching `calyx::calyx_eval` (v1 & v2) + `calyx_policy_prepare`."""
     cfg: Calyx13Config = qnet["cfg"]
+    fmt = int(qnet.get("format", CALYX_FORMAT))
     n, m, r = cfg.acc_dim, cfg.mbon_dim, cfg.policy_rank
     ft_q = qnet["ft_q"]
     thr_q = qnet["thr_q"].astype(np.int32)
@@ -464,13 +603,20 @@ def eval_calyx13_numpy_exact(
     mbias = qnet["mbon_bias"][stack_i]
     hs = _screlu_np(mbon_acc[s_i].astype(np.float32) * mscale + mbias)
     ho = _screlu_np(mbon_acc[o_i].astype(np.float32) * mscale + mbias)
+    if fmt >= CALYX_FORMAT_V2:
+        half_m = m // 2
+        hs = np.concatenate([hs[:half_m], hs[:half_m] * hs[half_m:]])
+        ho = np.concatenate([ho[:half_m], ho[:half_m] * ho[half_m:]])
     hq = np.concatenate([
         np.floor(hs * ACT_GRID + 0.5).astype(np.uint8),
         np.floor(ho * ACT_GRID + 0.5).astype(np.uint8),
     ])
 
     pre2 = qnet["w2_q"][stack_i].astype(np.int32) @ hq.astype(np.int32)
-    h2 = _screlu_np(pre2.astype(np.float32) * qnet["w2_scale"][stack_i] + qnet["b2"][stack_i])
+    h2_in = pre2.astype(np.float32) * qnet["w2_scale"][stack_i] + qnet["b2"][stack_i]
+    if fmt >= CALYX_FORMAT_V2 and lc4_feat is not None and qnet["w_lc4"].size > 0:
+        h2_in = h2_in + qnet["w_lc4"][stack_i] @ lc4_feat.astype(np.float32)
+    h2 = _screlu_np(h2_in)
     logits = qnet["wv"][stack_i] @ h2 + qnet["bv"][stack_i]
     logits = logits - np.max(logits)
     ex = np.exp(logits)

@@ -25,7 +25,9 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 import numpy as np
 
 from .calyx13 import (
+    CALYX_FORMAT_V2,
     Calyx13Config,
+    extract_lc4_looming_12_jax_from_codes,
     forward_calyx13_jax,
     init_calyx13_params,
     save_calyx13,
@@ -122,6 +124,7 @@ def decode_sc13_batch(recs: np.ndarray) -> Dict[str, np.ndarray]:
     pol_to = np.where(pol_valid, pol_to, 0).astype(np.int32)
 
     return {
+        "codes": codes,
         "feat_w": feat_w,
         "feat_b": feat_b,
         "stm": recs["stm"].astype(np.int32),
@@ -468,8 +471,13 @@ def train_calyx13(
     calyx_lut = jnp.array([1.65, 1.45, 1.35, 1.15, 1.35, 1.65, 0.90, 0.90], dtype=jnp.float32)
 
     def _loss_fn(p: Dict[str, Any], batch: Dict[str, Any], qat_flag: bool, apl_t: float) -> Tuple[Any, Dict[str, Any]]:
+        lc4_feat = (
+            extract_lc4_looming_12_jax_from_codes(batch["codes"], batch["stm"])
+            if cfg.format_version >= CALYX_FORMAT_V2
+            else None
+        )
         out = forward_calyx13_jax(
-            p, cfg, batch["feat_w"], batch["feat_b"], batch["stm"], batch["stack"], qat=qat_flag
+            p, cfg, batch["feat_w"], batch["feat_b"], batch["stm"], batch["stack"], qat=qat_flag, lc4_feat=lc4_feat
         )
         # Calyx-8 Ecological x PPL1/PAM Opponent-Process Dopamine sample weights
         cw = calyx_lut[batch["stack"]]

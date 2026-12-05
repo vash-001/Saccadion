@@ -26,7 +26,9 @@ if str(REPO_ROOT / "training") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "training"))
 
 from saccadion_tpu.calyx13 import (
+    CALYX_FORMAT_V2,
     Calyx13Config,
+    LC4_LOOMING_DIM,
     eval_calyx13_numpy_exact,
     export_calyx13_bytes,
     load_calyx13_bytes,
@@ -85,11 +87,57 @@ def calyx_regime_bucket_py(board: chess.Board) -> int:
     return 6 if (rm <= 6 or pawns <= 10) else 7
 
 
+def extract_lc4_looming_12_py(board: chess.Board) -> np.ndarray:
+    """Bit-exact Python mirror of `extract_lc4_looming_12` in `crates/saccadion-chess/src/features.rs`."""
+    stm = board.turn
+    opp = not stm
+    stm_atk = 0
+    opp_atk = 0
+    for sq, pc in board.piece_map().items():
+        m = board.attacks_mask(sq)
+        if pc.color == stm:
+            stm_atk |= m
+        else:
+            opp_atk |= m
+
+    def _kr(ksq: int) -> int:
+        return (1 << ksq) | int(chess.BB_KING_ATTACKS[ksq])
+
+    stm_kr = _kr(board.king(stm))
+    opp_kr = _kr(board.king(opp))
+    stm_p = int(board.pieces_mask(chess.PAWN, stm))
+    opp_p = int(board.pieces_mask(chess.PAWN, opp))
+    stm_min = int(board.pieces_mask(chess.KNIGHT, stm) | board.pieces_mask(chess.BISHOP, stm))
+    opp_min = int(board.pieces_mask(chess.KNIGHT, opp) | board.pieces_mask(chess.BISHOP, opp))
+    stm_maj = int(board.pieces_mask(chess.ROOK, stm) | board.pieces_mask(chess.QUEEN, stm))
+    opp_maj = int(board.pieces_mask(chess.ROOK, opp) | board.pieces_mask(chess.QUEEN, opp))
+    stm_adv = 0x00FF_FF00_0000_0000 if stm == chess.WHITE else 0x0000_0000_00FF_FF00
+    opp_adv = 0x0000_0000_00FF_FF00 if stm == chess.WHITE else 0x00FF_FF00_0000_0000
+
+    return np.array(
+        [
+            min((stm_p & opp_atk & ~stm_atk).bit_count() / 4.0, 1.0),
+            min((opp_p & stm_atk & ~opp_atk).bit_count() / 4.0, 1.0),
+            min((stm_min & opp_atk & ~stm_atk).bit_count() / 2.0, 1.0),
+            min((opp_min & stm_atk & ~opp_atk).bit_count() / 2.0, 1.0),
+            min((stm_maj & opp_atk).bit_count() / 2.0, 1.0),
+            min((opp_maj & stm_atk).bit_count() / 2.0, 1.0),
+            min((stm_kr & opp_atk).bit_count() / 8.0, 1.0),
+            min((opp_kr & stm_atk).bit_count() / 8.0, 1.0),
+            1.0 if len(board.pieces(chess.BISHOP, stm)) >= 2 else 0.0,
+            1.0 if len(board.pieces(chess.BISHOP, opp)) >= 2 else 0.0,
+            min((stm_p & stm_adv).bit_count() / 3.0, 1.0),
+            min((opp_p & opp_adv).bit_count() / 3.0, 1.0),
+        ],
+        dtype=np.float32,
+    )
+
+
 def _init_random_numpy_params(cfg: Calyx13Config, seed: int = 202613) -> dict:
     rng = np.random.default_rng(seed)
     n, m, h, s, r = cfg.acc_dim, cfg.mbon_dim, cfg.h2_dim, cfg.stacks, cfg.policy_rank
     m2 = 2 * m
-    return {
+    p = {
         "ft_w": rng.normal(0.0, 0.14, size=(HALFKA_DIM, n)).astype(np.float32),
         "thr": rng.uniform(0.10, 0.45, size=(n,)).astype(np.float32),
         "apl_beta": np.array([0.85, 0.85], dtype=np.float32),
@@ -105,6 +153,9 @@ def _init_random_numpy_params(cfg: Calyx13Config, seed: int = 202613) -> dict:
         "zto": rng.normal(0.0, 1.0 / np.sqrt(r), size=(POLICY_SQ_TABLE, r)).astype(np.float32),
         "bto": rng.normal(0.0, 0.10, size=(POLICY_SQ_TABLE,)).astype(np.float32),
     }
+    if cfg.format_version >= CALYX_FORMAT_V2:
+        p["w_lc4"] = rng.normal(0.0, 0.25, size=(s, h, LC4_LOOMING_DIM)).astype(np.float32)
+    return p
 
 
 def _policy_sq_py(stm: int, mirror: bool, pc_idx: int, sq: int) -> int:
@@ -152,7 +203,8 @@ def run_parity() -> None:
                 feat_b.append(halfka_index(1, ksq_b, c_i, p_i, sq))
 
             st = calyx_regime_bucket_py(b)
-            py_ev = eval_calyx13_numpy_exact(qnet, feat_w, feat_b, stm, st)
+            lc4_v = extract_lc4_looming_12_py(b)
+            py_ev = eval_calyx13_numpy_exact(qnet, feat_w, feat_b, stm, st, lc4_feat=lc4_v)
 
             assert py_ev["stack"] == rr["stack"], f"stack mismatch on {fen}: {py_ev['stack']} vs {rr['stack']}"
             assert py_ev["active"] == rr["active"], f"active KC mismatch on {fen}: {py_ev['active']} vs {rr['active']}"
