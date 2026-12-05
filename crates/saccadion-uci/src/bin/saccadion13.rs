@@ -6,7 +6,8 @@
 
 use saccadion_chess::movegen::{generate_legal, parse_uci_move};
 use saccadion_chess::position::Position;
-use saccadion_chess::types::MoveList;
+use saccadion_chess::types::{Color, MoveList, Square};
+use saccadion_data::pgn::parse_pgn_text;
 use saccadion_nn::weights::SaccadionWeights;
 use saccadion_nn::{CalyxConfig, CalyxNet};
 use saccadion_search::{time_allocation, CalyxSearchConfig, CalyxSearchEngine, MATE_SCORE, MATE_THRESHOLD};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-const NAME: &str = "Saccadion 13.0 (One Calyx)";
+const NAME: &str = "Saccadion 14.0 (One-Calyx + FlyWire RetroGNN Hybrid)";
 const AUTHOR: &str = "Saccadion Research Team";
 
 static OUT: OnceLock<Mutex<()>> = OnceLock::new();
@@ -144,6 +145,7 @@ impl App {
         send("option name PolicyWeight type spin default 1024 min 0 max 4096");
         send("option name TalAggression type spin default 15 min 0 max 100");
         send("option name WeightsPath type string default <empty>");
+        send("option name CortexPath type string default <empty>");
         send("option name ClearHash type button");
         send("uciok");
     }
@@ -227,12 +229,24 @@ impl App {
                 }
             }
             "weightspath" if !value.is_empty() => match load_engine(Path::new(&value), self.hash_mb) {
-                Ok(e) => {
+                Ok(mut e) => {
+                    if let Some(old) = self.engine.as_ref() {
+                        e.set_cortex(old.cortex.clone());
+                    }
                     send(format!("info string loaded {} ({})", value, describe(&e)));
                     self.weights = Some(PathBuf::from(&value));
                     self.engine = Some(e);
                 }
                 Err(e) => send(format!("info string {e}")),
+            },
+            "cortexpath" if !value.is_empty() => match SaccadionWeights::load_saccnet(Path::new(&value)) {
+                Ok(w) => {
+                    if let Some(e) = self.engine.as_mut() {
+                        e.set_cortex(Some(Arc::new(w)));
+                        send(format!("info string loaded FlyWire Stream-B RetroGNN Cortex from {value}"));
+                    }
+                }
+                Err(err) => send(format!("info string cortex load failed: {err}")),
             },
             _ => {}
         }
@@ -343,6 +357,149 @@ impl App {
         send(format!("policy {}", shown.join(" ")));
     }
 
+    fn explain(&mut self) {
+        self.settle(true);
+        let Some(engine) = self.engine.as_mut() else { return };
+        let mut legal = MoveList::new();
+        generate_legal(&mut self.pos, &mut legal);
+        let (cp, wdl, active, stack) = engine.evaluate(&self.pos);
+        let stack_names = ["PawnK", "Minor", "Rook", "NoQueen", "QEnd", "Sacrifice/Asym", "OpenQ", "Closed"];
+        send(format!(
+            "=== SACCADION 14 HYBRID EXPLAIN | FEN: {} ===",
+            self.pos.to_fen()
+        ));
+        send(format!(
+            "  One-Calyx : cp={cp:+} | WDL=[W:{:.1}% D:{:.1}% L:{:.1}%] | ActiveKC={active} | Stack=B{stack}({})",
+            wdl[0] * 100.0, wdl[1] * 100.0, wdl[2] * 100.0, stack_names[stack.min(7)]
+        ));
+        if let Some(sb) = engine.cortex_analyze(&self.pos, &legal) {
+            let flip = if self.pos.side_to_move == Color::Black { 56 } else { 0 };
+            let mut sqs: Vec<(usize, f32)> = sb.retro_goal_saliency.iter().copied().enumerate().collect();
+            sqs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let top_sqs: Vec<String> = sqs
+                .iter()
+                .take(5)
+                .map(|(sq, val)| format!("{}({:.0}%)", Square::new((sq ^ flip) as u8), val * 100.0))
+                .collect();
+            let sp = sb.strategic_pressure;
+            send(format!(
+                "  RetroGNN  : DeepCP={:+.0} | PFL2-Urgency={:.0}% | SubgraphSquares={}",
+                sb.deep_cp, sb.pfl2_sharpness * 100.0, sb.active_subgraph_mask.count_ones()
+            ));
+            send(format!("  GoalSqs   : {}", top_sqs.join("  ")));
+            send(format!(
+                "  Pressure  : MobCollapse={:.2} | Entropy={:.2} | KingPress={:.2} | Space={:.2} | Prophylaxis={:.2}",
+                sp[0], sp[1], sp[2], sp[3], sp[4]
+            ));
+            let top_m: Vec<String> = sb
+                .policy_moves
+                .iter()
+                .take(5)
+                .map(|pm| {
+                    let tag = if pm.expected_delta_cp < -140.0 {
+                        " [?? BLUNDER]"
+                    } else if pm.prob > 0.25 && !self.pos.see_ge(pm.mv, 0) {
+                        " [!! BRILLIANT?]"
+                    } else {
+                        ""
+                    };
+                    format!("{}({:.0}%,Nod={:+.0}cp){}", pm.mv.to_uci(), pm.prob * 100.0, pm.expected_delta_cp, tag)
+                })
+                .collect();
+            send(format!("  CortexPol : {}", top_m.join(" | ")));
+        } else {
+            send("  RetroGNN  : (no Stream-B Cortex loaded; pass --cortex <saccadion_v12.saccnet> for full GNN causality)");
+        }
+    }
+
+    fn review_pgn(&mut self, pgn_path: &Path, depth: i32) {
+        self.settle(true);
+        let text = match std::fs::read_to_string(pgn_path) {
+            Ok(t) => t,
+            Err(e) => {
+                send(format!("review error: {e}"));
+                return;
+            }
+        };
+        let games = parse_pgn_text(&text);
+        if games.is_empty() {
+            send("review: no games found in PGN");
+            return;
+        }
+        let g = &games[0];
+        let mut pos = match &g.start_fen {
+            Some(f) => Position::from_fen(f).unwrap_or_else(|_| Position::startpos()),
+            None => Position::startpos(),
+        };
+        send(format!("=== SACCADION 14 CAUSAL GAME REVIEW ({} plies, depth {}) ===", g.moves.len(), depth));
+        let (mut n_bril, mut n_great, mut n_blun, mut n_mist) = (0usize, 0usize, 0usize, 0usize);
+        for (ply, &(played, _)) in g.moves.iter().enumerate() {
+            let cfg = CalyxSearchConfig {
+                max_depth: depth,
+                threads: self.threads,
+                policy_weight: self.policy_weight,
+                tal_aggression: 0,
+                ..Default::default()
+            };
+            let (best_res, cortex_opt) = {
+                let Some(engine) = self.engine.as_mut() else { return };
+                let mut pos_s = pos.clone();
+                let r = engine.search(&mut pos_s, &cfg, |_| {});
+                let mut leg = MoveList::new();
+                generate_legal(&mut pos_s, &mut leg);
+                let cx = engine.cortex_analyze(&pos, &leg);
+                (r, cx)
+            };
+            let is_sac = !pos.see_ge(played, -120);
+            let undo = pos.make_move(played);
+            let after_cp = {
+                let Some(engine) = self.engine.as_mut() else { return };
+                let mut pos_a = pos.clone();
+                let ra = engine.search(&mut pos_a, &CalyxSearchConfig { max_depth: (depth - 1).max(4), ..cfg }, |_| {});
+                -ra.score_cp
+            };
+            let drop = best_res.score_cp - after_cp;
+            let move_no = ply / 2 + 1;
+            let side_s = if ply % 2 == 0 { "W" } else { "B" };
+            let tag = if played == best_res.best_move && is_sac && after_cp >= 80 {
+                n_bril += 1;
+                "!! BRILLIANT"
+            } else if drop >= 180 {
+                n_blun += 1;
+                "?? BLUNDER"
+            } else if drop >= 90 {
+                n_mist += 1;
+                "?  MISTAKE"
+            } else if played == best_res.best_move && best_res.score_cp >= 120 {
+                n_great += 1;
+                "!  GREAT"
+            } else {
+                ""
+            };
+            if !tag.is_empty() {
+                let mut why = String::new();
+                if let Some(sb) = cortex_opt {
+                    let flip = if ply % 2 == 1 { 56 } else { 0 };
+                    let mut sqs: Vec<(usize, f32)> = sb.retro_goal_saliency.iter().copied().enumerate().collect();
+                    sqs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    let sq_s: Vec<String> = sqs.iter().take(3).map(|(sq, _)| format!("{}", Square::new((sq ^ flip) as u8))).collect();
+                    why = format!(
+                        " | RetroTargets=[{}] KingPress={:.2} Proph={:.2} Urgency={:.0}%",
+                        sq_s.join(","), sb.strategic_pressure[2], sb.strategic_pressure[4], sb.pfl2_sharpness * 100.0
+                    );
+                }
+                send(format!(
+                    "  {move_no:3}.{side_s} {:5} [{tag:12}] best={:5} ({:+} -> {:+} cp, drop={drop:+}){why}",
+                    played.to_uci(), best_res.best_move.to_uci(), best_res.score_cp, after_cp
+                ));
+            }
+            let _ = undo;
+        }
+        send(format!(
+            "=== SUMMARY: Brilliant(!!)={n_bril} | Great(!)={n_great} | Mistake(?)={n_mist} | Blunder(??)={n_blun} ==="
+        ));
+    }
+
     fn parity_fen(&mut self, fen: &str) {
         self.settle(true);
         let Some(engine) = self.engine.as_mut() else { return };
@@ -442,6 +599,36 @@ fn main() {
             }
         }
     }
+    if let Some(idx) = args.iter().position(|a| a == "--cortex" || a == "-c") {
+        if let Some(p) = args.get(idx + 1) {
+            match SaccadionWeights::load_saccnet(Path::new(p)) {
+                Ok(w) => {
+                    if let Some(e) = app.engine.as_mut() {
+                        e.set_cortex(Some(Arc::new(w)));
+                    }
+                }
+                Err(err) => eprintln!("warning: could not load cortex {p}: {err}"),
+            }
+        }
+    }
+    if let Some(r_idx) = args.iter().position(|a| a == "review") {
+        if let Some(pgn_p) = args.get(r_idx + 1) {
+            let depth = args.get(r_idx + 2).and_then(|s| s.parse().ok()).unwrap_or(10);
+            warm_up(&mut app);
+            app.review_pgn(Path::new(pgn_p), depth);
+            return;
+        }
+    }
+    if let Some(e_idx) = args.iter().position(|a| a == "explain") {
+        if let Some(fen) = args.get(e_idx + 1) {
+            if let Ok(p) = Position::from_fen(fen) {
+                app.pos = p;
+            }
+        }
+        warm_up(&mut app);
+        app.explain();
+        return;
+    }
     if let Some(p_idx) = args.iter().position(|a| a == "parity") {
         let fens: Vec<String> = args[p_idx + 1..].to_vec();
         if fens.is_empty() {
@@ -500,6 +687,7 @@ fn main() {
             "go" => app.go(&tokens),
             "stop" => app.settle(true),
             "eval" => app.eval(),
+            "explain" => app.explain(),
             "bench" => {
                 let depth = tokens.get(1).and_then(|s| s.parse().ok()).unwrap_or(9);
                 app.bench(depth);

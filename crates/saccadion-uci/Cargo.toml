@@ -13,5 +13,6 @@ path = "src/bin/saccadion13.rs"
 
 [dependencies]
 saccadion-chess = { path = "../saccadion-chess" }
+saccadion-data = { path = "../saccadion-data" }
 saccadion-nn = { path = "../saccadion-nn" }
 saccadion-search = { path = "../saccadion-search" }

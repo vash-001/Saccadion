@@ -26,7 +26,8 @@ use saccadion_chess::position::Position;
 use saccadion_chess::types::{Color, Move, MoveList, Piece};
 use saccadion_chess::Bitboard;
 use saccadion_nn::{
-    calyx_eval, calyx_policy_prepare, calyx_policy_score, CalyxEval, CalyxNet, CalyxStack, CalyxWork,
+    calyx_eval, calyx_policy_prepare, calyx_policy_score, evaluate_stream_b, CalyxEval, CalyxNet,
+    CalyxStack, CalyxWork, SaccadionWeights, StreamBOutput,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -185,6 +186,8 @@ struct Worker {
     policy_weight: i32,
     tal_aggression: i32,
     root_color: Color,
+    /// Saccadion 14 Smart Hybrid: 64-bit Active Critical Chess-Subgraph computed ONCE at root by Stream B!
+    active_subgraph_mask: u64,
     aborted: bool,
 }
 
@@ -253,6 +256,7 @@ impl Worker {
             policy_weight: 1024,
             tal_aggression: 15,
             root_color: Color::White,
+            active_subgraph_mask: 0,
             aborted: false,
         }
     }
@@ -1010,6 +1014,15 @@ impl Worker {
                     if mv == self.killers[ply][0] || mv == self.killers[ply][1] || mv == self.counter_move(ply + 1) {
                         r -= 1;
                     }
+                    // Saccadion 14 Smart Hybrid: 1-cycle FlyWire 6ch X-Ray Retrograde Subgraph LMR Protection!
+                    if ply <= 6 && self.active_subgraph_mask != 0 {
+                        let stm_flip = if self.root_color == Color::Black { 56 } else { 0 };
+                        let u_bit = 1u64 << (mv.from_sq().index() ^ stm_flip);
+                        let v_bit = 1u64 << (mv.to_sq().index() ^ stm_flip);
+                        if (self.active_subgraph_mask & (u_bit | v_bit)) != 0 {
+                            r -= 1;
+                        }
+                    }
                     r = r.clamp(0, new_depth - 1);
                 }
                 let mut s = -self.pvs(pos, new_depth - r, ply + 1, -alpha - 1, -alpha, false, true, true, Move::NULL);
@@ -1117,9 +1130,11 @@ impl Worker {
     }
 }
 
-/// The Saccadion 13 engine: iterative deepening over [`Worker`]s sharing one Calyx and one TT.
+/// The Saccadion 14 Smart Hybrid engine: One-Calyx AVX2 tree + optional Root-Only Stream B RetroGNN Cortex.
 pub struct CalyxSearchEngine {
     pub net: Arc<CalyxNet>,
+    /// Optional FlyWire Stream B Cortex (6ch X-Ray Retrograde GNN + CX + World Model + Noduli Blunder-Veto).
+    pub cortex: Option<Arc<SaccadionWeights>>,
     tt: Arc<TtTable>,
     stop: Arc<AtomicBool>,
     shared_nodes: Arc<AtomicU64>,
@@ -1135,7 +1150,34 @@ impl CalyxSearchEngine {
         let shared_nodes = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let main = Box::new(Worker::new(Arc::clone(&net), Arc::clone(&tt), Arc::clone(&shared_nodes), Arc::clone(&stop)));
-        Self { net, tt, stop, shared_nodes, main: Some(main), hash_mb }
+        Self { net, cortex: None, tt, stop, shared_nodes, main: Some(main), hash_mb }
+    }
+
+    /// Attaches or clears the optional Root-Only Stream B Retrograde GNN + Causal Cortex (`SACCNET1`).
+    pub fn set_cortex(&mut self, cortex: Option<Arc<SaccadionWeights>>) {
+        self.cortex = cortex;
+    }
+
+    pub fn has_cortex(&self) -> bool {
+        self.cortex.is_some()
+    }
+
+    /// Runs the full FlyWire Stream B Retrograde X-Ray GNN + CX + Noduli analysis on `pos` (for root/explain/review).
+    pub fn cortex_analyze(&mut self, pos: &Position, legal: &MoveList) -> Option<StreamBOutput> {
+        let cortex = self.cortex.as_ref()?.clone();
+        let (root_cp, _, _, _) = self.evaluate(pos);
+        let mbon_summary = vec![0.0f32; cortex.cfg.mbon_dim];
+        Some(evaluate_stream_b(
+            pos,
+            legal,
+            &cortex,
+            &mbon_summary,
+            root_cp as f32,
+            None,
+            0.25,
+            0.50,
+            false,
+        ))
     }
 
     /// Builds the engine from loaded weights; fails unless they are a One-Calyx (`SACCALY1`) net.
@@ -1216,7 +1258,7 @@ impl CalyxSearchEngine {
         if root_list.is_empty() {
             return SearchResult::default();
         }
-        let root_moves: Vec<Move> = root_list.as_slice().to_vec();
+        let mut root_moves: Vec<Move> = root_list.as_slice().to_vec();
         let mut result = SearchResult::default();
         if root_moves.len() == 1 {
             result.best_move = root_moves[0];
@@ -1225,6 +1267,56 @@ impl CalyxSearchEngine {
             result.pv = vec![root_moves[0]];
             result.elapsed_ms = start.elapsed().as_millis() as u64;
             return result;
+        }
+
+        // Saccadion 14 Smart Hybrid Root Cortex Deliberation (ONCE at ply 0; 0 ns inside tree!):
+        // Computes 6-ch X-Ray Retrograde Subgraph + PFL3 Policy + Noduli Blunder-Veto + PFL2 Urgency!
+        let mut root_subgraph_mask: u64 = 0;
+        let mut dyn_tal_agg = cfg.tal_aggression;
+        if let Some(cortex) = self.cortex.as_ref().cloned() {
+            if cfg.max_depth >= 4 {
+                let (root_cp, _, _, _) = self.evaluate(pos);
+                let mbon_summary = vec![0.0f32; cortex.cfg.mbon_dim];
+                let sb = evaluate_stream_b(
+                    pos,
+                    &root_list,
+                    &cortex,
+                    &mbon_summary,
+                    root_cp as f32,
+                    None,
+                    0.25,
+                    0.50,
+                    false,
+                );
+                root_subgraph_mask = sb.active_subgraph_mask;
+                if sb.pfl2_sharpness > 0.55 && dyn_tal_agg > 0 {
+                    dyn_tal_agg = (dyn_tal_agg + ((sb.pfl2_sharpness - 0.50) * 20.0) as i32).min(100);
+                }
+                // Order root moves by PFL3 Policy + Noduli Blunder-Veto (creative winners first, blunders last!)
+                if !sb.policy_moves.is_empty() {
+                    let mut scored: Vec<(Move, f32)> = root_moves
+                        .iter()
+                        .map(|&mv| {
+                            let s = sb
+                                .policy_moves
+                                .iter()
+                                .find(|pm| pm.mv == mv)
+                                .map(|pm| {
+                                    let blunder_pen = if pm.expected_delta_cp < -120.0 {
+                                        pm.expected_delta_cp * 0.02
+                                    } else {
+                                        0.0
+                                    };
+                                    pm.logit + blunder_pen
+                                })
+                                .unwrap_or(-10.0);
+                            (mv, s)
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    root_moves = scored.into_iter().map(|(m, _)| m).collect();
+                }
+            }
         }
 
         self.stop.store(false, Ordering::Relaxed);
@@ -1245,8 +1337,9 @@ impl CalyxSearchEngine {
         main.aborted = false;
         main.max_nodes = cfg.max_nodes;
         main.policy_weight = cfg.policy_weight;
-        main.tal_aggression = cfg.tal_aggression;
+        main.tal_aggression = dyn_tal_agg;
         main.root_color = pos.side_to_move;
+        main.active_subgraph_mask = root_subgraph_mask;
         main.moved.fill(u16::MAX);
         main.prev_moves.fill(Move::NULL);
         main.pv_len.fill(0);
@@ -1268,13 +1361,15 @@ impl CalyxSearchEngine {
                 let stop = Arc::clone(&self.stop);
                 let mut pos_h = pos.clone();
                 let max_nodes = cfg.max_nodes;
-                let tal_agg = cfg.tal_aggression;
+                let tal_agg = dyn_tal_agg;
                 let root_col = pos.side_to_move;
+                let sub_mask = root_subgraph_mask;
                 scope.spawn(move || {
                     let mut worker = Worker::new(net, tt, shared, stop);
                     worker.max_nodes = max_nodes;
                     worker.tal_aggression = tal_agg;
                     worker.root_color = root_col;
+                    worker.active_subgraph_mask = sub_mask;
                     worker.stack.reset_root(&pos_h, &worker.net);
                     // Helpers start at different depths so their results complement the main thread.
                     let mut d = 1 + (tid & 1) as i32;
